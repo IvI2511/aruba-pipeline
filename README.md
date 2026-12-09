@@ -68,3 +68,15 @@ tests/               pruebas: extracción contra una API simulada y reglas de li
 ```
 
 Documento técnico de la Fase 2: `informe/Fase2_Pipeline.md` (y su PDF).
+
+## Equipo e historial del repositorio
+
+El código se desarrolló por módulos, en gran parte trabajando juntos, y se integró en este repositorio el 9/12/2026. Cada commit lleva como autor a la persona que se encargó principalmente de esa parte:
+
+| Rol | Responsable | Partes |
+|---|---|---|
+| Limpieza y calidad | Iván David Castaño | reglas R01 a R26 y cuarentena, capa plata, calidad automatizada |
+| Modelo y base de datos | Abril Cortés Galán | diseño del modelo estrella, capa oro, carga en MySQL |
+| Extracción | Martín José García Navarro | cliente de la API, extracción incremental, registro de ejecuciones y marcas de agua |
+| Arquitectura, orquestación y documentación | Daniel Hernanz Sesma | base del proyecto, orquestación con Docker y panel, documento técnico |
+| Ingesta y fuentes | Celestino Viejo Caballero | capa bronce, fuentes externas, API simulada y pruebas |
