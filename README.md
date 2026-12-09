@@ -80,3 +80,24 @@ El código se desarrolló por módulos, en gran parte trabajando juntos, y se in
 | Extracción | Martín José García Navarro | cliente de la API, extracción incremental, registro de ejecuciones y marcas de agua |
 | Arquitectura, orquestación y documentación | Daniel Hernanz Sesma | base del proyecto, orquestación con Docker y panel, documento técnico |
 | Ingesta y fuentes | Celestino Viejo Caballero | capa bronce, fuentes externas, API simulada y pruebas |
+
+## Cronología real del trabajo
+
+Fechas tomadas del registro del proyecto (bitácora del equipo y fechas de los archivos). El repositorio se creó al final, el 9/12/2026, así que los commits llevan esa fecha; esta tabla es la que cuenta cuándo se hizo cada cosa.
+
+| Fecha | Qué se hizo | Rol |
+|---|---|---|
+| 6/11/2026 | Fase 1: fuentes externas (clima, mar, OSM, cruceros, turismo) con sus licencias | Ingesta y fuentes (Celestino) |
+| 18/11/2026 | Lago de datos con Spark: capa bronce | Ingesta y fuentes (Celestino) |
+| 18/11/2026 | Capa plata: limpieza y deduplicado sobre los problemas de la Fase 1 | Limpieza y calidad (Iván) |
+| 18/11/2026 | Modelo estrella (8 hechos, 15 dimensiones), capa oro, tablas para tableros y exportación a MySQL con claves foráneas | Modelo y base de datos (Abril) |
+| 19/11/2026 | Diagramas del modelo estrella (una estrella por hecho, constelación y matriz bus) | Modelo y base de datos (Abril) |
+| 25/11/2026 | Enunciado de la Fase 2. Base del paquete `pipeline/` y configuración por variables de entorno | Arquitectura y orquestación (Dani) |
+| 25/11/2026 | Cliente de la API con reintentos, extracción incremental por ventanas, marcas de agua y registro de ejecuciones | Extracción (Martín) |
+| 25/11/2026 | API simulada y pruebas de la extracción; referencias geográficas (costa y relieve) | Ingesta y fuentes (Celestino) |
+| 25/11/2026 | Trazabilidad de los 21 problemas de la Fase 1 en las reglas R01 a R26, cuarentena y controles de calidad automáticos | Limpieza y calidad (Iván) |
+| 25/11/2026 | Hecho nuevo `hecho_eventos_estado` (9 hechos) y tablas de control `ctl_*` en MySQL | Modelo y base de datos (Abril) |
+| 25/11/2026 | Orquestador `python -m pipeline`, Dockerfile y `docker-compose.pipeline.yml` | Arquitectura y orquestación (Dani) |
+| 30/11/2026 | Segunda ejecución completa sin datos nuevos (comprobación de idempotencia) y documento técnico en PDF | Arquitectura y documentación (Dani) |
+| 2/12/2026 | Panel en vivo para la demo y modo con API simulada; ajustes en la extracción | Dani y Martín |
+| 9/12/2026 | Integración en este repositorio | Todo el equipo |
