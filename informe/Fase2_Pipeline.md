@@ -2,7 +2,9 @@
 
 **Proyecto Big Data I · UEM 2026-27 · GR1** · Cliente: Gobierno de Aruba · Fase CRISP-DM: *Data Preparation*
 
-Repositorio: carpeta `Proyecto Aruba/` (código en `pipeline/` y `scripts/20-24`, DDL en `sql/`, pruebas en `tests/`, instrucciones en `README.md`). Los anexos B y C se generan desde el código y la última ejecución (`python scripts/27_informe_fase2_pdf.py`).
+**Equipo:** Iván David Castaño, Abril Cortés Galán, Daniel Hernanz Sesma, Celestino Viejo Caballero y Martín José García Navarro
+
+**Repositorio del equipo:** https://github.com/IvI2511/aruba-pipeline (código en `pipeline/` y `scripts/20-24`, DDL en `sql/`, pruebas en `tests/`, instrucciones en `README.md`). Los anexos B y C se generan desde el código y la última ejecución (`python scripts/27_informe_fase2_pdf.py`).
 
 ## 1. Resumen ejecutivo
 

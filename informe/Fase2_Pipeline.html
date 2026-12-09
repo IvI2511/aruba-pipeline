@@ -14,7 +14,8 @@ p em { color: #51606f; font-size: 8.8pt; }
 ul { margin-top: 2pt; }
 pre { background: #f1f4f7; padding: 6pt; font-size: 8pt; white-space: pre-wrap; } h2 { page-break-before: auto; }</style></head><body><h1>Proyecto Aruba. Fase 2: pipeline de carga</h1>
 <p><strong>Proyecto Big Data I · UEM 2026-27 · GR1</strong> · Cliente: Gobierno de Aruba · Fase CRISP-DM: <em>Data Preparation</em></p>
-<p>Repositorio: carpeta <code>Proyecto Aruba/</code> (código en <code>pipeline/</code> y <code>scripts/20-24</code>, DDL en <code>sql/</code>, pruebas en <code>tests/</code>, instrucciones en <code>README.md</code>). Los anexos B y C se generan desde el código y la última ejecución (<code>python scripts/27_informe_fase2_pdf.py</code>).</p>
+<p><strong>Equipo:</strong> Iván David Castaño, Abril Cortés Galán, Daniel Hernanz Sesma, Celestino Viejo Caballero y Martín José García Navarro</p>
+<p><strong>Repositorio del equipo:</strong> https://github.com/IvI2511/aruba-pipeline (código en <code>pipeline/</code> y <code>scripts/20-24</code>, DDL en <code>sql/</code>, pruebas en <code>tests/</code>, instrucciones en <code>README.md</code>). Los anexos B y C se generan desde el código y la última ejecución (<code>python scripts/27_informe_fase2_pdf.py</code>).</p>
 <h2>1. Resumen ejecutivo</h2>
 <p>Construimos un pipeline que, con <strong>un solo comando</strong> (<code>python -m pipeline completo</code> o <code>incremental</code>), extrae los datos de la API del cliente y de seis fuentes públicas, los guarda tal como llegan, aplica de forma trazable los tratamientos de calidad propuestos en la Fase 1 y deja un <strong>modelo en estrella de 9 hechos y 15 dimensiones en MySQL</strong>, listo para Power BI.</p>
 <ul>
