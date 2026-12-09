@@ -1,0 +1,12 @@
+requests>=2.32
+pandas>=2.2
+numpy
+matplotlib
+seaborn
+plotly
+pyarrow
+pytest
+pyspark>=4.0,<5
+python-dateutil
+shapely>=2.0
+markdown
