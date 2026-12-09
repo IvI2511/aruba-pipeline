@@ -23,6 +23,7 @@ pre { background: #f1f4f7; padding: 6pt; font-size: 8pt; white-space: pre-wrap; 
 <li><strong>Limpieza trazable.</strong> Cada uno de los 21 problemas de la Fase 1 tiene al menos una regla (R01 a R26), con su acción y el módulo y la función donde se aplica. Lo que no pasa una validación va a una <strong>cuarentena</strong> con el motivo y la fila original, en lugar de borrarse.</li>
 <li><strong>Ciclo de vida de los eventos.</strong> Cada extracción vuelve a pedir <code>/events/{id}</code> de los eventos abiertos. El estado de cada evento (programado, en curso o resuelto) se versiona en <code>hecho_eventos_estado</code>, así que se puede analizar tanto el estado actual como su evolución.</li>
 <li><strong>Calidad automática.</strong> En cada carga corren unos 120 controles: completitud, unicidad, rangos, integridad referencial, recuentos entre capas y porcentaje de cruce con las fuentes externas. Generan un informe que compara con la situación de la Fase 1.</li>
+<li><strong>Panel en vivo para seguir la carga.</strong> <code>python -m pipeline panel</code> muestra cada ejecución paso a paso (extracción, capas del lago, MySQL y controles), permite lanzarla y detenerla, y reproduce las ejecuciones pasadas. Con la API simulada se puede hacer la demo sin VPN.</li>
 <li><strong>Reproducible e idempotente.</strong> Las dependencias están declaradas, las credenciales solo viven en variables de entorno, hay Docker y <strong>16 pruebas unitarias</strong> (la API se simula, no hace falta VPN). Repetir una ejecución sin datos nuevos deja el resultado igual.</li>
 </ul>
 <h2>2. Arquitectura y decisiones tecnológicas</h2>
@@ -354,13 +355,23 @@ pre { background: #f1f4f7; padding: 6pt; font-size: 8pt; white-space: pre-wrap; 
 <li><code>python -m pytest -q tests</code> para las pruebas</li>
 </ol>
 <p>Con Docker: <code>docker compose -f docker-compose.pipeline.yml run --rm pipeline completo</code>.</p>
+<p><strong>Panel en vivo</strong> (<code>python -m pipeline panel</code>, en http://127.0.0.1:8770). Es una página local, sin dependencias externas, para seguir una carga mientras ocurre y para la demo:</p>
+<ul>
+<li>un diagrama animado del flujo (API, aterrizaje, bronce, plata, oro y MySQL) que se ilumina con cada paso;</li>
+<li>las ventanas de la extracción llenándose, las peticiones a la API y los reintentos;</li>
+<li>las tablas de cada capa a medida que se escriben, los controles de calidad con su resultado y las reglas de limpieza aplicadas;</li>
+<li>una consola con el log, el historial de ejecuciones y las marcas de agua de cada recurso;</li>
+<li>botones para lanzar y detener una ejecución (completa o incremental, con las mismas opciones que la línea de comandos) y para <strong>reproducir</strong> cualquier ejecución pasada a 1×, 5× o 25×.</li>
+</ul>
+<p>Solo escucha en 127.0.0.1, así que no expone nada fuera del equipo.</p>
+<p><strong>Modo demo con API simulada</strong> (<code>python -m pipeline incremental --demo</code>, o la opción "Demo: API simulada" del panel). La extracción usa <code>pipeline/api_simulada.py</code>, una API local que imita a la del cliente: mismas rutas, ventanas, límite de filas por petición y un error 503 cada 17 peticiones para que se vean los reintentos. Lo extraído va a <code>lago/_demo/</code> y no toca los datos reales; el resto del pipeline corre con lo que hay en <code>data/api</code>. La misma API simulada es la que usan las pruebas de la extracción.</p>
 <p><strong>Limitaciones</strong></p>
 <ul>
 <li><strong>Datos simulados.</strong> La API es un simulador. El desfase del ciclo diario (unas 5 h) se documenta y no se corrige hasta que el cliente lo confirme (decisión #2).</li>
 <li><strong>Llegadas tardías.</strong> Un evento publicado con un inicio anterior a la última marca de agua no se recogería. En la Fase 1 no se vio ninguno, y la API no devuelve datos del futuro.</li>
 <li><strong>Ciclo de vida.</strong> Solo se observa con la frecuencia de las ejecuciones: un evento que abre y cierra entre dos cargas aparece directamente resuelto.</li>
 <li><strong>Plata y oro se reconstruyen enteros</strong> en cada carga. Es adecuado para unos millones de filas; con el histórico completo convendría un oro incremental (claves <code>max(sk) + 1</code> y <code>MERGE</code>).</li>
-<li><strong>Sin VPN no hay extracción.</strong> La demo en directo depende de la VPN de la universidad; sin ella se puede ejecutar con <code>--sin-extraccion</code> sobre lo ya descargado.</li>
+<li><strong>Sin VPN no hay extracción real.</strong> La extracción contra la API del cliente depende de la VPN de la universidad. Sin ella, la demo puede usar la API simulada (<code>--demo</code>) o <code>--sin-extraccion</code> sobre lo ya descargado.</li>
 <li><strong>Docker.</strong> El <code>docker-compose.pipeline.yml</code> está escrito, pero no se probó en este equipo.</li>
 </ul>
 <p><strong>Trabajo futuro</strong></p>

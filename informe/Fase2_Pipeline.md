@@ -14,6 +14,7 @@ Construimos un pipeline que, con **un solo comando** (`python -m pipeline comple
 - **Limpieza trazable.** Cada uno de los 21 problemas de la Fase 1 tiene al menos una regla (R01 a R26), con su acción y el módulo y la función donde se aplica. Lo que no pasa una validación va a una **cuarentena** con el motivo y la fila original, en lugar de borrarse.
 - **Ciclo de vida de los eventos.** Cada extracción vuelve a pedir `/events/{id}` de los eventos abiertos. El estado de cada evento (programado, en curso o resuelto) se versiona en `hecho_eventos_estado`, así que se puede analizar tanto el estado actual como su evolución.
 - **Calidad automática.** En cada carga corren unos 120 controles: completitud, unicidad, rangos, integridad referencial, recuentos entre capas y porcentaje de cruce con las fuentes externas. Generan un informe que compara con la situación de la Fase 1.
+- **Panel en vivo para seguir la carga.** `python -m pipeline panel` muestra cada ejecución paso a paso (extracción, capas del lago, MySQL y controles), permite lanzarla y detenerla, y reproduce las ejecuciones pasadas. Con la API simulada se puede hacer la demo sin VPN.
 - **Reproducible e idempotente.** Las dependencias están declaradas, las credenciales solo viven en variables de entorno, hay Docker y **16 pruebas unitarias** (la API se simula, no hace falta VPN). Repetir una ejecución sin datos nuevos deja el resultado igual.
 
 ## 2. Arquitectura y decisiones tecnológicas
@@ -199,13 +200,25 @@ El **informe de calidad** de cada ejecución (`informe/calidad/Informe_calidad.m
 
 Con Docker: `docker compose -f docker-compose.pipeline.yml run --rm pipeline completo`.
 
+**Panel en vivo** (`python -m pipeline panel`, en http://127.0.0.1:8770). Es una página local, sin dependencias externas, para seguir una carga mientras ocurre y para la demo:
+
+- un diagrama animado del flujo (API, aterrizaje, bronce, plata, oro y MySQL) que se ilumina con cada paso;
+- las ventanas de la extracción llenándose, las peticiones a la API y los reintentos;
+- las tablas de cada capa a medida que se escriben, los controles de calidad con su resultado y las reglas de limpieza aplicadas;
+- una consola con el log, el historial de ejecuciones y las marcas de agua de cada recurso;
+- botones para lanzar y detener una ejecución (completa o incremental, con las mismas opciones que la línea de comandos) y para **reproducir** cualquier ejecución pasada a 1×, 5× o 25×.
+
+Solo escucha en 127.0.0.1, así que no expone nada fuera del equipo.
+
+**Modo demo con API simulada** (`python -m pipeline incremental --demo`, o la opción "Demo: API simulada" del panel). La extracción usa `pipeline/api_simulada.py`, una API local que imita a la del cliente: mismas rutas, ventanas, límite de filas por petición y un error 503 cada 17 peticiones para que se vean los reintentos. Lo extraído va a `lago/_demo/` y no toca los datos reales; el resto del pipeline corre con lo que hay en `data/api`. La misma API simulada es la que usan las pruebas de la extracción.
+
 **Limitaciones**
 
 - **Datos simulados.** La API es un simulador. El desfase del ciclo diario (unas 5 h) se documenta y no se corrige hasta que el cliente lo confirme (decisión #2).
 - **Llegadas tardías.** Un evento publicado con un inicio anterior a la última marca de agua no se recogería. En la Fase 1 no se vio ninguno, y la API no devuelve datos del futuro.
 - **Ciclo de vida.** Solo se observa con la frecuencia de las ejecuciones: un evento que abre y cierra entre dos cargas aparece directamente resuelto.
 - **Plata y oro se reconstruyen enteros** en cada carga. Es adecuado para unos millones de filas; con el histórico completo convendría un oro incremental (claves `max(sk) + 1` y `MERGE`).
-- **Sin VPN no hay extracción.** La demo en directo depende de la VPN de la universidad; sin ella se puede ejecutar con `--sin-extraccion` sobre lo ya descargado.
+- **Sin VPN no hay extracción real.** La extracción contra la API del cliente depende de la VPN de la universidad. Sin ella, la demo puede usar la API simulada (`--demo`) o `--sin-extraccion` sobre lo ya descargado.
 - **Docker.** El `docker-compose.pipeline.yml` está escrito, pero no se probó en este equipo.
 
 **Trabajo futuro**
