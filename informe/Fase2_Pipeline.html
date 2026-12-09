@@ -1,0 +1,3503 @@
+<!doctype html><html lang='es'><head><meta charset='utf-8'><title>Fase 2 · Pipeline de carga · Aruba</title><style>
+@page { size: A4; margin: 18mm 16mm 18mm 16mm; }
+body { font-family: "Segoe UI", Calibri, Arial, sans-serif; font-size: 10.3pt; line-height: 1.42; color: #1b2733; }
+h1 { font-size: 19pt; color: #0b3a5f; margin: 0 0 4pt; }
+h2 { font-size: 13.5pt; color: #0b3a5f; border-bottom: 1.2pt solid #0b6fb3; padding-bottom: 2pt; margin-top: 16pt; page-break-after: avoid; }
+h3 { font-size: 11pt; color: #0b3a5f; margin-top: 10pt; page-break-after: avoid; }
+table { border-collapse: collapse; width: 100%; margin: 6pt 0 10pt; font-size: 8.6pt; page-break-inside: auto; }
+th { background: #e6eef5; text-align: left; }
+th, td { border: 0.6pt solid #b8c7d6; padding: 3pt 5pt; vertical-align: top; }
+tr { page-break-inside: avoid; }
+code { font-family: Consolas, monospace; font-size: 8.8pt; background: #f1f4f7; padding: 0 2pt; }
+img { max-width: 100%; display: block; margin: 8pt auto 2pt; }
+p em { color: #51606f; font-size: 8.8pt; }
+ul { margin-top: 2pt; }
+pre { background: #f1f4f7; padding: 6pt; font-size: 8pt; white-space: pre-wrap; } h2 { page-break-before: auto; }</style></head><body><h1>Proyecto Aruba. Fase 2: pipeline de carga</h1>
+<p><strong>Proyecto Big Data I · UEM 2026-27 · GR1</strong> · Cliente: Gobierno de Aruba · Fase CRISP-DM: <em>Data Preparation</em></p>
+<p>Repositorio: carpeta <code>Proyecto Aruba/</code> (código en <code>pipeline/</code> y <code>scripts/20-24</code>, DDL en <code>sql/</code>, pruebas en <code>tests/</code>, instrucciones en <code>README.md</code>). Los anexos B y C se generan desde el código y la última ejecución (<code>python scripts/27_informe_fase2_pdf.py</code>).</p>
+<h2>1. Resumen ejecutivo</h2>
+<p>Construimos un pipeline que, con <strong>un solo comando</strong> (<code>python -m pipeline completo</code> o <code>incremental</code>), extrae los datos de la API del cliente y de seis fuentes públicas, los guarda tal como llegan, aplica de forma trazable los tratamientos de calidad propuestos en la Fase 1 y deja un <strong>modelo en estrella de 9 hechos y 15 dimensiones en MySQL</strong>, listo para Power BI.</p>
+<ul>
+<li><strong>Extracción robusta e incremental.</strong> Usa ventanas automáticas sin huecos ni solapamientos y paginación hacia atrás dentro de cada ventana. Reintenta con espera progresiva ante errores de red, 429 y 5xx, y guarda una marca de agua por recurso. Cada respuesta original se conserva en JSON con sus metadatos.</li>
+<li><strong>Limpieza trazable.</strong> Cada uno de los 21 problemas de la Fase 1 tiene al menos una regla (R01 a R26), con su acción y el módulo y la función donde se aplica. Lo que no pasa una validación va a una <strong>cuarentena</strong> con el motivo y la fila original, en lugar de borrarse.</li>
+<li><strong>Ciclo de vida de los eventos.</strong> Cada extracción vuelve a pedir <code>/events/{id}</code> de los eventos abiertos. El estado de cada evento (programado, en curso o resuelto) se versiona en <code>hecho_eventos_estado</code>, así que se puede analizar tanto el estado actual como su evolución.</li>
+<li><strong>Calidad automática.</strong> En cada carga corren unos 120 controles: completitud, unicidad, rangos, integridad referencial, recuentos entre capas y porcentaje de cruce con las fuentes externas. Generan un informe que compara con la situación de la Fase 1.</li>
+<li><strong>Reproducible e idempotente.</strong> Las dependencias están declaradas, las credenciales solo viven en variables de entorno, hay Docker y <strong>16 pruebas unitarias</strong> (la API se simula, no hace falta VPN). Repetir una ejecución sin datos nuevos deja el resultado igual.</li>
+</ul>
+<h2>2. Arquitectura y decisiones tecnológicas</h2>
+<p><img alt="Arquitectura del pipeline" src="fig_fase2/arquitectura.png" /></p>
+<p><em>Figura 1. Fuentes, zona de aterrizaje, capas del lago, destino relacional y consumo.</em></p>
+<table>
+<thead>
+<tr>
+<th>Capa</th>
+<th>Qué contiene</th>
+<th>Por qué</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Aterrizaje</strong> (<code>data/api</code>, <code>data/raw</code>, <code>data/externos</code>)</td>
+<td>Parquet acumulado de cada recurso de la API, respuesta original en JSON comprimido con metadatos y observaciones de los eventos</td>
+<td>Separa la descarga del procesamiento: se puede rehacer todo el lago sin volver a llamar a la API</td>
+</tr>
+<tr>
+<td><strong>Bronce</strong> (<code>lago/bronce</code>)</td>
+<td>Copia sin transformar, con linaje (<code>_origen</code>, <code>_fila</code>, <code>_ingesta_utc</code>), una partición por carga</td>
+<td>Auditoría y reproceso. La historia de cargas alimenta la dimensión de estaciones de tipo 2</td>
+</tr>
+<tr>
+<td><strong>Plata</strong> (<code>lago/plata</code>)</td>
+<td>Datos tipados, en UTC más la hora de Aruba, sin duplicados, con banderas, correcciones y <strong>cuarentena</strong></td>
+<td>Aquí vive toda la limpieza de la Fase 1, regla por regla</td>
+</tr>
+<tr>
+<td><strong>Oro</strong> (<code>lago/oro</code> y MySQL <code>aruba_oro</code>)</td>
+<td>Modelo dimensional (Kimball) con claves sustitutas, miembros desconocidos y SCD2</td>
+<td>Lo que consume Power BI, con integridad referencial garantizada</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Estrategia de carga: mixta.</strong></p>
+<ul>
+<li><strong>Inventarios</strong> (estaciones, POI, vías): pocos datos, se piden enteros en cada ejecución. Su historia queda en bronce.</li>
+<li><strong>Eventos y lecturas</strong>: incrementales, con marca de agua.</li>
+<li><strong>Plata y oro</strong>: se reconstruyen enteros en cada corrida. Con 1,3 M de lecturas por año tardan minutos, y así se evita la complejidad de fusionar hechos ya cargados.</li>
+<li><strong>MySQL</strong>: se recrea en cada carga, de modo que la carga es idempotente.</li>
+</ul>
+<p><strong>Alternativas evaluadas</strong></p>
+<table>
+<thead>
+<tr>
+<th>Decisión</th>
+<th>Elegido</th>
+<th>Alternativas</th>
+<th>Por qué</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Extracción</td>
+<td>Python + <code>requests</code></td>
+<td>Pentaho (Kettle), Airbyte</td>
+<td>La lógica de ventanas, paginación hacia atrás y ciclo de vida es código a medida: en Kettle sería un job difícil de probar; Airbyte no conoce esta API. Python permite pruebas unitarias con una API falsa</td>
+</tr>
+<tr>
+<td>Transformación</td>
+<td>PySpark 4 (Spark SQL)</td>
+<td>pandas, DuckDB, Kettle</td>
+<td>El volumen actual (≈ 3,5 M de filas en bronce) cabría en pandas, pero Spark es la tecnología de la asignatura y el mismo código corre en el clúster Hadoop del <code>docker-compose</code> (<code>infra/</code>) si el cliente amplía el histórico (≈ 9 M de lecturas desde 2020) o el número de estaciones. <strong>Coste</strong>: arranque de unos 10 s por paso y Java como dependencia</td>
+</tr>
+<tr>
+<td>Formato del lago</td>
+<td>Parquet particionado (Hive)</td>
+<td>CSV, Delta Lake</td>
+<td>Columnar, tipado y comprimido; lo leen Spark, pandas y Power BI. Delta añadiría transacciones que con un solo escritor no hacen falta</td>
+</tr>
+<tr>
+<td>Destino</td>
+<td><strong>MySQL 8.4</strong></td>
+<td>PostgreSQL, SQL Server</td>
+<td>El que se usa en clase y en el laboratorio; conector nativo en Power BI; claves foráneas y <code>LOAD DATA</code> rápido. PostgreSQL sería equivalente; SQL Server obliga a Windows o a una imagen pesada</td>
+</tr>
+<tr>
+<td>Orquestación</td>
+<td><code>python -m pipeline</code> (un comando) + Docker</td>
+<td>Airflow, cron</td>
+<td>Para una carga diaria con 7 pasos lineales, Airflow es infraestructura de sobra; el orquestador propio registra pasos, duraciones y errores. Se programa con cron o el Programador de tareas</td>
+</tr>
+<tr>
+<td>Seguridad</td>
+<td><code>.env</code> excluido de git + variables de entorno</td>
+<td>credenciales en el código</td>
+<td>Requisito del enunciado; <code>.env.ejemplo</code> documenta qué hace falta</td>
+</tr>
+</tbody>
+</table>
+<h2>3. Extracción</h2>
+<p><strong>Endpoints.</strong> El pipeline usa:</p>
+<ul>
+<li>los documentados <code>/stations</code>, <code>/pois</code>, <code>/roads</code>, <code>/pois/types</code> y <code>/roads/types</code>;</li>
+<li>los no documentados <code>/stations/{id}/readings</code>, <code>/events</code> y <code>/events/{id}</code>, bajo <code>/api/v1/</code>.</li>
+</ul>
+<p><code>/export/*</code> pide un token de sesión y no se usa (problema 20 de la Fase 1).</p>
+<p><strong>Ventanas sin huecos ni solapamientos</strong> (<code>pipeline/extraccion.py</code>, <code>ventanas</code> y <code>bajar_ventana</code>).</p>
+<ul>
+<li>El periodo <code>[desde, hasta)</code> se parte en intervalos semiabiertos contiguos <code>[a, b)</code>: 7 días para las lecturas (2 016 filas por estación) y 90 días para los eventos (unos 2 700).</li>
+<li>La API incluye el extremo <code>to</code>, así que se pide hasta <code>b − 1 s</code> y además se filtra <code>a ≤ t &lt; b</code>.</li>
+<li>En la Fase 1 se vio que el límite real es de <strong>filas</strong>, no de ventana: como máximo 10 000, de la más reciente a la más antigua. Por eso, si una ventana llega al tope, se sigue hacia atrás dentro de ella, bajando <code>to</code> a la fila más vieja, y se descartan por id las repetidas.</li>
+<li>Las pruebas comprueban que las ventanas cubren el periodo exacto y que la paginación hacia atrás recupera todo sin repetir.</li>
+</ul>
+<p><strong>Paginación de inventarios.</strong> Se usa <code>limit</code>/<code>offset</code> hasta <code>has_more = false</code>, y se comprueba que lo recibido coincide con <code>total</code>.</p>
+<p><strong>Errores, tiempos de espera y reintentos</strong> (<code>pipeline/api.py</code>).</p>
+<ul>
+<li>Cada petición tiene un tiempo de espera de 60 s y entre peticiones hay una pausa de 0,3 s.</li>
+<li>Los errores de red, 429 y 5xx se reintentan hasta 5 veces con espera exponencial (1, 2, 4, 8, 16 s, con un 0-25 % de azar y un tope de 60 s). Si la API manda <code>Retry-After</code>, se respeta.</li>
+<li>Los demás 4xx no se reintentan: repetirlos daría el mismo error.</li>
+<li>Todo es configurable con variables de entorno.</li>
+</ul>
+<p><strong>Carga incremental</strong> (<code>pipeline/control.py</code>, <code>MarcasAgua</code>).</p>
+<ul>
+<li>Cada recurso (eventos y las lecturas de cada estación) guarda en <code>lago/_control/marcas_agua.json</code> hasta qué instante se cargó.</li>
+<li>La siguiente ejecución empieza exactamente ahí, así que tampoco hay huecos ni solapamientos entre ejecuciones.</li>
+<li>Las marcas <strong>solo avanzan cuando los datos ya están escritos</strong>: si una ejecución se corta, la siguiente vuelve a pedir desde la última marca confirmada.</li>
+<li>En la zona de aterrizaje se actualiza por clave (<code>id</code>), de modo que una fila repetida nunca se duplica.</li>
+</ul>
+<p><strong>Ciclo de vida de los eventos.</strong></p>
+<ul>
+<li>En cada ejecución se vuelve a pedir <code>/events/{id}</code> de los eventos que seguían abiertos (sin fin o con fin posterior a la extracción).</li>
+<li>Cada respuesta se guarda como una <strong>observación</strong> (<code>eventos_observaciones</code>: evento, momento, origen, severidad, inicio y fin publicados).</li>
+<li>En plata, cada cambio de estado o de fin publicado abre una versión nueva (R14).</li>
+</ul>
+<p><strong>Capa raw y registro de ejecuciones.</strong></p>
+<ul>
+<li>Cada respuesta, también las de error, se guarda en <code>data/raw/api/&lt;recurso&gt;/ejecucion=&lt;id&gt;/&lt;n&gt;.json.gz</code> con la ejecución, el endpoint, la URL, los parámetros, el código HTTP, la fecha de extracción, la duración y el número de registros.</li>
+<li>Cada ejecución deja su log en <code>logs/&lt;id&gt;.log</code> y una línea en <code>lago/_control/ejecuciones.jsonl</code>: inicio, fin, estado, cada paso con su duración y lo extraído por recurso (peticiones, filas recibidas, nuevas, actualizadas y errores).</li>
+<li>Ese registro también se carga en MySQL (<code>ctl_ejecucion</code>, <code>ctl_paso</code> y <code>ctl_extraccion</code>).</li>
+</ul>
+<p><strong>Arranque sin VPN.</strong> <code>--semilla-fase1</code> toma lo que se descargó en la Fase 1 (1 264 896 lecturas de un año y 71 965 eventos) como primera carga y deja las marcas de agua donde terminó. Con la VPN conectada, el siguiente <code>incremental</code> sigue desde ahí.</p>
+<h2>4. Transformación y limpieza</h2>
+<p>Todas las reglas están en <code>scripts/21_lago_plata.py</code> (Spark SQL). El catálogo vive en <code>pipeline/reglas.py</code>, del que se generan la tabla de trazabilidad (anexo A y <code>docs/Trazabilidad_calidad.md</code>) y las tablas <code>ctl_problema_fase1</code>, <code>ctl_regla_calidad</code> y <code>ctl_regla_problema</code> de MySQL. Hay cuatro tipos de acción:</p>
+<ul>
+<li><strong>Cuarentena</strong> (<code>plata/cuarentena</code>): la fila sale de plata y queda con su tabla, clave, regla, motivo, la fila original en JSON y la ejecución. Se aplica a duplicados (R01, R08 y R17), nulos en la clave o estación inexistente (R02), valores físicamente imposibles (R03), coordenadas fuera de la isla (R09) y eventos con tipo o inicio nulos o con el fin antes del inicio (R11). La función <code>pipeline.reglas.separar</code> evalúa las reglas en orden y gana la primera que se incumple. <code>deduplicar</code> se queda con la última versión según el orden del archivo.</li>
+<li><strong>Banderas</strong>, sin borrar filas:</li>
+<li>eventos: en el mar según la costa de OSM (R10), inicio redondeado a :00 o :30 (R15) y <code>road_id</code> inexistente (R12);</li>
+<li>lecturas: régimen de humedad desde el 1/10/2026 (R05), atípicos de presión y viento fuera de 3·IQR (R06) y lluvia extrema (R07);</li>
+<li>vías: tramos gemelos (R16);</li>
+<li>estaciones: altitud dudosa frente al relieve (R24).</li>
+<li><strong>Correcciones</strong>:</li>
+<li>límite de velocidad imposible, imputado con la mediana de su tipo de vía (R18);</li>
+<li>nombres genéricos "Road N" pasados a nulo (R19);</li>
+<li>direcciones vacías pasadas a nulo (R22);</li>
+<li>los "shelter", reclasificados como gazebos de playa (R23);</li>
+<li>estado de los eventos (R14).</li>
+</ul>
+<p>Se conserva el valor original en otra columna (<code>limite_kmh_original</code>, <code>tipo</code>).
+- <strong>Documentación</strong>: lo que no se debe corregir sin el cliente. El desfase del ciclo diario (R04, decisión #2) no se corrige, la red vial fragmentada (R20) y la capacidad nula de los POI (R21) quedan documentadas.</p>
+<p><strong>Mínimos del enunciado.</strong></p>
+<ul>
+<li><strong>Tipado</strong>: fechas ISO 8601 y épocas Unix pasan a <code>TIMESTAMP</code>, y los números a <code>DOUBLE</code>/<code>BIGINT</code>.</li>
+<li><strong>Formatos y unidades</strong>: las unidades van en el nombre de cada columna (<code>_c</code>, <code>_pct</code>, <code>_kmh</code>, <code>_hpa</code>, <code>_mm</code>, <code>_km</code>); en los cruceros, <code>6.00</code> pasa a 06:00 y <code>24.00</code> al día siguiente.</li>
+<li><strong>Zona horaria única: UTC</strong>. La hora local de Aruba (UTC−4 todo el año, <code>America/Aruba</code>) va en columnas <code>_local</code>, con la conversión hecha por Spark.</li>
+<li>Nulos, duplicados, rangos y coordenadas: las reglas de arriba.</li>
+</ul>
+<p>Los resultados de la última ejecución (filas por regla, cuarentena por motivo y el antes y después de cada problema) están en el anexo C.</p>
+<h2>5. Integración de fuentes externas</h2>
+<table>
+<thead>
+<tr>
+<th>Fuente</th>
+<th>Licencia</th>
+<th>Clave de unión con la API</th>
+<th>Granularidad: cómo se resuelve</th>
+<th>Cruce</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Open-Meteo</strong>, clima real horario (ERA5-Land, IFS)</td>
+<td>CC BY 4.0</td>
+<td>estación (<code>estacion_sk</code>) + fecha + hora</td>
+<td>Celda de unos 9 km frente a la estación puntual: se asigna a cada estación la celda que la contiene (6 puntos para las 12 estaciones). Horario frente a cada 5 min: las lecturas se agregan a la hora</td>
+<td>ver anexo C</td>
+</tr>
+<tr>
+<td><strong>Open-Meteo Marine</strong></td>
+<td>CC BY 4.0</td>
+<td>fecha + hora (punto del mar)</td>
+<td>3 puntos frente a la costa; hora local</td>
+<td>hecho aparte (<code>hecho_mar_horario</code>)</td>
+</tr>
+<tr>
+<td><strong>OpenStreetMap</strong>: costa, red vial, servicios</td>
+<td>ODbL 1.0</td>
+<td>coordenadas</td>
+<td>Punto en polígono (evento en tierra o en el mar), base más cercana y ruta por la red (tiempos de llegada)</td>
+<td>ver anexo C</td>
+</tr>
+<tr>
+<td><strong>OpenSky Network</strong>: vuelos de TNCA</td>
+<td>uso no comercial con cuenta</td>
+<td>fecha + hora</td>
+<td>Cada movimiento a la hora local de aterrizaje o despegue</td>
+<td>ver anexo C</td>
+</tr>
+<tr>
+<td><strong>Aruba Ports Authority</strong>: cruceros</td>
+<td>información pública, se cita la fuente</td>
+<td>fecha (y hora local)</td>
+<td>Escalas de varios días unidas en una fila; hora local</td>
+<td>ver anexo C</td>
+</tr>
+<tr>
+<td><strong>Aruba Tourism Authority</strong></td>
+<td>información pública, se cita la fuente</td>
+<td>mes</td>
+<td>Hecho mensual con su propia dimensión (<code>dim_mes</code>, resumen de <code>dim_fecha</code>)</td>
+<td>7 meses</td>
+</tr>
+</tbody>
+</table>
+<p>Las licencias se verificaron en la Fase 1 (<code>informe/Fuentes_externas.md</code>). Las condiciones se respetan así:</p>
+<ul>
+<li>se cita cada fuente en la web y en este documento;</li>
+<li>uso no comercial y educativo;</li>
+<li>las credenciales de OpenSky viven solo en <code>.env</code>.</li>
+</ul>
+<p>El porcentaje que cruza lo calcula cada ejecución en los controles de integración (anexo C).</p>
+<h2>6. Modelo de datos</h2>
+<p><img alt="Constelación del modelo" src="img/modelo_constelacion.png" /></p>
+<p><em>Figura 2. Constelación de hechos: 9 procesos de negocio que comparten 7 dimensiones conformadas.</em></p>
+<ul>
+<li><strong>Grano de cada hecho</strong>:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Hecho</th>
+<th>Grano</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>hecho_eventos</code></td>
+<td>un incidente</td>
+</tr>
+<tr>
+<td><code>hecho_eventos_estado</code></td>
+<td>una versión del estado de un incidente</td>
+</tr>
+<tr>
+<td><code>hecho_respuestas</code></td>
+<td>un servicio que acude a un incidente</td>
+</tr>
+<tr>
+<td><code>hecho_lecturas_horarias</code></td>
+<td>una estación en una hora</td>
+</tr>
+<tr>
+<td><code>hecho_vuelos</code></td>
+<td>un aterrizaje o despegue</td>
+</tr>
+<tr>
+<td><code>hecho_escalas_cruceros</code></td>
+<td>una escala</td>
+</tr>
+<tr>
+<td><code>hecho_turismo_mensual</code></td>
+<td>un mes</td>
+</tr>
+<tr>
+<td><code>hecho_clima_real_horario</code></td>
+<td>una estación en una hora</td>
+</tr>
+<tr>
+<td><code>hecho_mar_horario</code></td>
+<td>un punto del mar en una hora</td>
+</tr>
+</tbody>
+</table>
+<p>El detalle por tabla está en el anexo B.
+- <strong>Claves</strong>:
+  - las dimensiones tienen claves sustitutas enteras (<code>_sk</code>), asignadas con <code>ROW_NUMBER</code> en un orden determinista, así que repetir la carga da las mismas claves;
+  - hay miembros especiales con clave negativa: −1 desconocido o no aplica, −2 vía que no existe en el catálogo;
+  - <code>dim_estacion</code> es de <strong>tipo 2</strong>, y los hechos se enlazan con la versión vigente en su fecha;
+  - las claves de los hechos se declaran en <code>lago/_modelo.json</code>.
+- <strong>Relaciones</strong>: todas las claves foráneas de los hechos son <code>NOT NULL</code> y apuntan a la clave primaria de su dimensión. El DDL generado (<code>sql/oro_modelo_estrella.sql</code> y <code>sql/control_ddl.sql</code>) declara <code>PRIMARY KEY</code>, <code>FOREIGN KEY</code> y <code>NOT NULL</code>, y la carga en MySQL se hace <strong>con las claves foráneas activas</strong>.
+- <strong>Para Power BI</strong>: medidas con su aditividad documentada, por ejemplo las temperaturas medias ponderadas por <code>n_lecturas</code> y la lluvia semiaditiva. <code>dim_fecha</code> lleva festivos de Aruba y temporada alta, y las descripciones van en español.</p>
+<h2>7. Calidad: controles implementados y resultados</h2>
+<p><code>pipeline/calidad.py</code> corre al final de cada carga. Un fallo marca la ejecución como <code>con_fallos_de_calidad</code> y el comando termina con error. Los controles son:</p>
+<table>
+<thead>
+<tr>
+<th>Tipo</th>
+<th>Qué comprueba</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Completitud</td>
+<td>columnas obligatorias de plata sin nulos; claves foráneas de cada hecho sin nulos</td>
+</tr>
+<tr>
+<td>Unicidad</td>
+<td>clave natural de cada tabla de plata; clave declarada de cada tabla del oro</td>
+</tr>
+<tr>
+<td>Rangos</td>
+<td>7 variables de las lecturas en su rango físico; coordenadas dentro de la isla; duraciones y tiempos de llegada ≥ 0; 1 a 12 lecturas por hora; ningún evento en el futuro</td>
+</tr>
+<tr>
+<td>Integridad referencial</td>
+<td>cada clave foránea de cada hecho existe en su dimensión (40 relaciones)</td>
+</tr>
+<tr>
+<td>Recuentos entre capas</td>
+<td>aterrizaje = bronce; bronce = plata + cuarentena; plata = oro (eventos, estados, suma de lecturas)</td>
+</tr>
+<tr>
+<td>Integración</td>
+<td>porcentaje de filas que cruzan con cada fuente externa</td>
+</tr>
+</tbody>
+</table>
+<p>Además, la capa oro (<code>scripts/22_lago_oro.py</code>) corta la carga si encuentra claves huérfanas, conteos que no concilian o versiones de tipo 2 solapadas, y la carga en MySQL compara las filas de cada tabla con las del lago.</p>
+<p>El <strong>informe de calidad</strong> de cada ejecución (<code>informe/calidad/Informe_calidad.md</code>, anexo C) incluye las métricas de extracción, las filas por capa, la cuarentena por motivo, el resultado de cada control y la tabla <strong>antes y después</strong>: cada problema de la Fase 1, las filas que tenía entonces y lo que hizo esta carga.</p>
+<h2>8. Ejecución, limitaciones y trabajo futuro</h2>
+<p><strong>Ejecución</strong>: ver <code>README.md</code>. En resumen:</p>
+<ol>
+<li><code>pip install -r requirements.txt</code></li>
+<li>copiar <code>.env.ejemplo</code> como <code>.env</code> y completar MySQL</li>
+<li>conectar la VPN</li>
+<li><code>python -m pipeline completo</code> la primera vez y <code>python -m pipeline incremental</code> después</li>
+<li><code>python -m pytest -q tests</code> para las pruebas</li>
+</ol>
+<p>Con Docker: <code>docker compose -f docker-compose.pipeline.yml run --rm pipeline completo</code>.</p>
+<p><strong>Limitaciones</strong></p>
+<ul>
+<li><strong>Datos simulados.</strong> La API es un simulador. El desfase del ciclo diario (unas 5 h) se documenta y no se corrige hasta que el cliente lo confirme (decisión #2).</li>
+<li><strong>Llegadas tardías.</strong> Un evento publicado con un inicio anterior a la última marca de agua no se recogería. En la Fase 1 no se vio ninguno, y la API no devuelve datos del futuro.</li>
+<li><strong>Ciclo de vida.</strong> Solo se observa con la frecuencia de las ejecuciones: un evento que abre y cierra entre dos cargas aparece directamente resuelto.</li>
+<li><strong>Plata y oro se reconstruyen enteros</strong> en cada carga. Es adecuado para unos millones de filas; con el histórico completo convendría un oro incremental (claves <code>max(sk) + 1</code> y <code>MERGE</code>).</li>
+<li><strong>Sin VPN no hay extracción.</strong> La demo en directo depende de la VPN de la universidad; sin ella se puede ejecutar con <code>--sin-extraccion</code> sobre lo ya descargado.</li>
+<li><strong>Docker.</strong> El <code>docker-compose.pipeline.yml</code> está escrito, pero no se probó en este equipo.</li>
+</ul>
+<p><strong>Trabajo futuro</strong></p>
+<ul>
+<li>Cargar el histórico completo de lecturas (2020 a hoy, unos 9 M) en el clúster de <code>infra/</code>.</li>
+<li>Oro incremental.</li>
+<li>Programar la carga diaria (cron o Airflow si crecen los pasos).</li>
+<li>Refrescar en el mismo comando las fuentes externas con cupo diario (OpenSky).</li>
+<li>Conectar Power BI a <code>aruba_oro</code> en la fase siguiente.</li>
+</ul>
+<h2>Anexo C. Informe de calidad de la última ejecución</h2>
+<blockquote>
+<p>Generado por <code>pipeline/calidad.py</code> al final de cada carga. No editar a mano.</p>
+</blockquote>
+<ul>
+<li>Modo: <strong>incremental</strong> · inicio 2026-11-30T07:38:59+00:00 UTC</li>
+<li>Controles: <strong>117 correctos</strong>, <strong>0 fallidos</strong>, 0 avisos, 6 métricas de integración</li>
+</ul>
+<h3>Filas por capa</h3>
+<table>
+<thead>
+<tr>
+<th>Tabla</th>
+<th style="text-align: right;">Filas</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>plata.eventos</td>
+<td style="text-align: right;">71.965</td>
+</tr>
+<tr>
+<td>plata.lecturas</td>
+<td style="text-align: right;">1.261.440</td>
+</tr>
+<tr>
+<td>plata.vias</td>
+<td style="text-align: right;">5.229</td>
+</tr>
+<tr>
+<td>plata.estaciones</td>
+<td style="text-align: right;">12</td>
+</tr>
+<tr>
+<td>oro.dim_fecha</td>
+<td style="text-align: right;">3.287</td>
+</tr>
+<tr>
+<td>oro.dim_mes</td>
+<td style="text-align: right;">108</td>
+</tr>
+<tr>
+<td>oro.dim_hora</td>
+<td style="text-align: right;">25</td>
+</tr>
+<tr>
+<td>oro.dim_estacion</td>
+<td style="text-align: right;">13</td>
+</tr>
+<tr>
+<td>oro.dim_zona</td>
+<td style="text-align: right;">7</td>
+</tr>
+<tr>
+<td>oro.dim_via</td>
+<td style="text-align: right;">5.231</td>
+</tr>
+<tr>
+<td>oro.dim_tipo_evento</td>
+<td style="text-align: right;">11</td>
+</tr>
+<tr>
+<td>oro.dim_severidad</td>
+<td style="text-align: right;">5</td>
+</tr>
+<tr>
+<td>oro.dim_servicio</td>
+<td style="text-align: right;">4</td>
+</tr>
+<tr>
+<td>oro.dim_base</td>
+<td style="text-align: right;">16</td>
+</tr>
+<tr>
+<td>oro.dim_aerolinea</td>
+<td style="text-align: right;">83</td>
+</tr>
+<tr>
+<td>oro.dim_aeropuerto</td>
+<td style="text-align: right;">166</td>
+</tr>
+<tr>
+<td>oro.dim_buque</td>
+<td style="text-align: right;">141</td>
+</tr>
+<tr>
+<td>oro.dim_muelle</td>
+<td style="text-align: right;">8</td>
+</tr>
+<tr>
+<td>oro.dim_punto_mar</td>
+<td style="text-align: right;">4</td>
+</tr>
+<tr>
+<td>oro.hecho_eventos</td>
+<td style="text-align: right;">71.965</td>
+</tr>
+<tr>
+<td>oro.hecho_respuestas</td>
+<td style="text-align: right;">87.282</td>
+</tr>
+<tr>
+<td>oro.hecho_eventos_estado</td>
+<td style="text-align: right;">71.965</td>
+</tr>
+<tr>
+<td>oro.hecho_lecturas_horarias</td>
+<td style="text-align: right;">105.132</td>
+</tr>
+<tr>
+<td>oro.hecho_vuelos</td>
+<td style="text-align: right;">9.895</td>
+</tr>
+<tr>
+<td>oro.hecho_escalas_cruceros</td>
+<td style="text-align: right;">959</td>
+</tr>
+<tr>
+<td>oro.hecho_turismo_mensual</td>
+<td style="text-align: right;">7</td>
+</tr>
+<tr>
+<td>oro.hecho_clima_real_horario</td>
+<td style="text-align: right;">52.788</td>
+</tr>
+<tr>
+<td>oro.hecho_mar_horario</td>
+<td style="text-align: right;">26.394</td>
+</tr>
+</tbody>
+</table>
+<h3>Cuarentena por motivo</h3>
+<table>
+<thead>
+<tr>
+<th>Tabla</th>
+<th>Regla</th>
+<th>Motivo</th>
+<th style="text-align: right;">Filas</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>lecturas</td>
+<td>R01</td>
+<td>Misma estación y mismo instante repetidos: se queda la última versión, la otra va a cuarentena</td>
+<td style="text-align: right;">3.456</td>
+</tr>
+<tr>
+<td>vias</td>
+<td>R17</td>
+<td>Tramo repetido (misma fila entera, también el id): se queda la última copia</td>
+<td style="text-align: right;">278</td>
+</tr>
+</tbody>
+</table>
+<h3>Antes y después: los problemas de la Fase 1</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">#</th>
+<th>Dataset</th>
+<th>Problema</th>
+<th style="text-align: right;">Filas en la Fase 1</th>
+<th>Reglas</th>
+<th>Qué hizo esta carga</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1</td>
+<td>lecturas</td>
+<td>Un día entero repetido con valores distintos (31/10)</td>
+<td style="text-align: right;">3.456</td>
+<td>R01</td>
+<td>R01: 3.456 (cuarentena)</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td>lecturas</td>
+<td>Ciclo diario desfasado unas 5 h (máximos a las 22 h y a las 8 h)</td>
+<td style="text-align: right;">1.264.896</td>
+<td>R04</td>
+<td>documentado (sin filas que tratar)</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td>lecturas</td>
+<td>Salto brusco de humedad media el 2026-10-01 (75,4 % -&gt; 82,7 %)</td>
+<td style="text-align: right;">3.456</td>
+<td>R05</td>
+<td>R05: 126.264 (bandera regimen_humedad)</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td>lecturas</td>
+<td>Atípicos fuera de 3·IQR</td>
+<td style="text-align: right;">5.030</td>
+<td>R06</td>
+<td>R06: 5.027 (bandera atipico_presion)</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td>lecturas</td>
+<td>Lluvia &gt; 10 mm en 5 minutos</td>
+<td style="text-align: right;">92</td>
+<td>R07</td>
+<td>R07: 91 (bandera lluvia_extrema)</td>
+</tr>
+<tr>
+<td style="text-align: right;">6</td>
+<td>lecturas</td>
+<td>Atípicos fuera de 3·IQR</td>
+<td style="text-align: right;">4.065</td>
+<td>R26</td>
+<td>R26: 4.063 (bandera atipico_viento)</td>
+</tr>
+<tr>
+<td style="text-align: right;">7</td>
+<td>eventos</td>
+<td>road_id que no existe en /roads</td>
+<td style="text-align: right;">1.917</td>
+<td>R12</td>
+<td>R12: 1.917 (estado_via = inexistente)</td>
+</tr>
+<tr>
+<td style="text-align: right;">8</td>
+<td>eventos</td>
+<td>road_id nulo (depende del tipo)</td>
+<td style="text-align: right;">41.740</td>
+<td>R13</td>
+<td>R13: 41.740 (estado_via = sin_via)</td>
+</tr>
+<tr>
+<td style="text-align: right;">9</td>
+<td>eventos</td>
+<td>Eventos ubicados en el mar</td>
+<td style="text-align: right;">210</td>
+<td>R09, R10</td>
+<td>R09: 0 (cuarentena); R10: 210 (bandera en_tierra)</td>
+</tr>
+<tr>
+<td style="text-align: right;">10</td>
+<td>eventos</td>
+<td>resolved_at en el futuro: eventos en curso</td>
+<td style="text-align: right;">3</td>
+<td>R14</td>
+<td>R14: 4 (estado_actual)</td>
+</tr>
+<tr>
+<td style="text-align: right;">11</td>
+<td>eventos</td>
+<td>El 86 % empieza en :00 o :30</td>
+<td style="text-align: right;">62.174</td>
+<td>R15</td>
+<td>R15: 62.166 (bandera inicio_redondeado)</td>
+</tr>
+<tr>
+<td style="text-align: right;">12</td>
+<td>vias</td>
+<td>Tramos repetidos con otro id</td>
+<td style="text-align: right;">278</td>
+<td>R16, R17</td>
+<td>R17: 278 (cuarentena (se queda la última fila)); R16: 0 (bandera via_gemela_id)</td>
+</tr>
+<tr>
+<td style="text-align: right;">13</td>
+<td>vias</td>
+<td>Velocidad máxima &lt; 10 km/h</td>
+<td style="text-align: right;">1</td>
+<td>R18</td>
+<td>R18: 1 (imputado con la mediana de su tipo)</td>
+</tr>
+<tr>
+<td style="text-align: right;">14</td>
+<td>vias</td>
+<td>Nombre genérico 'Road <número>'</td>
+<td style="text-align: right;">962</td>
+<td>R19</td>
+<td>R19: 962 (nombre_oficial nulo)</td>
+</tr>
+<tr>
+<td style="text-align: right;">15</td>
+<td>vias</td>
+<td>Red vial fragmentada en 51 componentes</td>
+<td style="text-align: right;">1.680</td>
+<td>R20</td>
+<td>documentado (sin filas que tratar)</td>
+</tr>
+<tr>
+<td style="text-align: right;">16</td>
+<td>pois</td>
+<td>capacity nula</td>
+<td style="text-align: right;">611</td>
+<td>R21</td>
+<td>R21: 611 (documentado: no se usa)</td>
+</tr>
+<tr>
+<td style="text-align: right;">17</td>
+<td>pois</td>
+<td>address vacía</td>
+<td style="text-align: right;">443</td>
+<td>R22</td>
+<td>R22: 443 (nulo)</td>
+</tr>
+<tr>
+<td style="text-align: right;">18</td>
+<td>pois</td>
+<td>Los 'shelter' son gazebos de playa, no refugios</td>
+<td style="text-align: right;">81</td>
+<td>R23</td>
+<td>R23: 81 (tipo_corregido = gazebo_playa)</td>
+</tr>
+<tr>
+<td style="text-align: right;">19</td>
+<td>estaciones</td>
+<td>Altitud declarada distinta del relieve (&gt; 25 m)</td>
+<td style="text-align: right;">2</td>
+<td>R24</td>
+<td>R24: 2 (bandera elevacion_dudosa)</td>
+</tr>
+<tr>
+<td style="text-align: right;">20</td>
+<td>api</td>
+<td>Los endpoints ocultos dan sin token lo que /export protege</td>
+<td style="text-align: right;">-</td>
+<td>R25</td>
+<td>documentado (sin filas que tratar)</td>
+</tr>
+<tr>
+<td style="text-align: right;">21</td>
+<td>api</td>
+<td>Zona horaria ambigua (Z, pero lotes cortados a medianoche de Madrid)</td>
+<td style="text-align: right;">-</td>
+<td>R04</td>
+<td>documentado (sin filas que tratar)</td>
+</tr>
+</tbody>
+</table>
+<h3>Controles</h3>
+<table>
+<thead>
+<tr>
+<th>Tipo</th>
+<th>Tabla</th>
+<th>Control</th>
+<th>Resultado</th>
+<th style="text-align: right;">Valor</th>
+<th style="text-align: right;">Esperado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>completitud</td>
+<td>plata.eventos</td>
+<td>evento_id sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.eventos</td>
+<td>tipo sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.eventos</td>
+<td>severidad sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.eventos</td>
+<td>inicio_utc sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.eventos</td>
+<td>latitud sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.eventos</td>
+<td>longitud sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>lectura_id sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>estacion_id sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>ts_utc sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>temperatura_c sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>humedad_pct sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>viento_kmh sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>presion_hpa sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>lluvia_mm sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>visibilidad_km sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.lecturas</td>
+<td>uv sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.vias</td>
+<td>via_id sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.vias</td>
+<td>tipo_via sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.vias</td>
+<td>limite_kmh sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.estaciones</td>
+<td>estacion_id sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>plata.estaciones</td>
+<td>codigo sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_eventos</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_respuestas</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_eventos_estado</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_lecturas_horarias</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_vuelos</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_escalas_cruceros</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_turismo_mensual</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_clima_real_horario</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>completitud</td>
+<td>oro.hecho_mar_horario</td>
+<td>claves foráneas sin nulos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>plata.eventos</td>
+<td>clave (evento_id) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>plata.lecturas</td>
+<td>clave (estacion_id, ts_utc) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>plata.vias</td>
+<td>clave (via_id) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>plata.estaciones</td>
+<td>clave (estacion_id) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_fecha</td>
+<td>clave (fecha_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_mes</td>
+<td>clave (mes_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_hora</td>
+<td>clave (hora_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_estacion</td>
+<td>clave (estacion_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_zona</td>
+<td>clave (zona_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_via</td>
+<td>clave (via_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_tipo_evento</td>
+<td>clave (tipo_evento_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_severidad</td>
+<td>clave (severidad_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_servicio</td>
+<td>clave (servicio_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_base</td>
+<td>clave (base_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_aerolinea</td>
+<td>clave (aerolinea_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_aeropuerto</td>
+<td>clave (aeropuerto_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_buque</td>
+<td>clave (buque_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_muelle</td>
+<td>clave (muelle_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.dim_punto_mar</td>
+<td>clave (punto_mar_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_eventos</td>
+<td>clave (evento_id) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_respuestas</td>
+<td>clave (evento_id, servicio_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_eventos_estado</td>
+<td>clave (evento_id, version) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_lecturas_horarias</td>
+<td>clave (estacion_sk, fecha_sk, hora_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_vuelos</td>
+<td>clave (icao24, movimiento, momento_local) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_escalas_cruceros</td>
+<td>clave (buque_sk, fecha_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_turismo_mensual</td>
+<td>clave (mes_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_clima_real_horario</td>
+<td>clave (estacion_sk, fecha_sk, hora_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>unicidad</td>
+<td>oro.hecho_mar_horario</td>
+<td>clave (punto_mar_sk, fecha_sk, hora_sk) única</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.lecturas</td>
+<td>temperatura_c entre 5 y 50</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.lecturas</td>
+<td>humedad_pct entre 0 y 100</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.lecturas</td>
+<td>viento_kmh entre 0 y 250</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.lecturas</td>
+<td>presion_hpa entre 870 y 1085</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.lecturas</td>
+<td>lluvia_mm entre 0 y 400</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.lecturas</td>
+<td>visibilidad_km entre 0 y 100</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.lecturas</td>
+<td>uv entre 0 y 20</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.eventos</td>
+<td>coordenadas dentro de la isla</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.eventos</td>
+<td>duración ≥ 0</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>oro.hecho_respuestas</td>
+<td>tiempo de llegada ≥ 0</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>oro.hecho_lecturas_horarias</td>
+<td>entre 1 y 12 lecturas por hora (cada 5 min)</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>rangos</td>
+<td>plata.eventos</td>
+<td>ningún evento empieza en el futuro</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos</td>
+<td>fecha_sk -&gt; dim_fecha</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos</td>
+<td>hora_sk -&gt; dim_hora</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos</td>
+<td>tipo_evento_sk -&gt; dim_tipo_evento</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos</td>
+<td>severidad_sk -&gt; dim_severidad</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos</td>
+<td>via_sk -&gt; dim_via</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos</td>
+<td>zona_sk -&gt; dim_zona</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos</td>
+<td>estacion_sk -&gt; dim_estacion</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos</td>
+<td>servicio_principal_sk -&gt; dim_servicio</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_respuestas</td>
+<td>fecha_sk -&gt; dim_fecha</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_respuestas</td>
+<td>hora_sk -&gt; dim_hora</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_respuestas</td>
+<td>servicio_sk -&gt; dim_servicio</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_respuestas</td>
+<td>base_sk -&gt; dim_base</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_respuestas</td>
+<td>tipo_evento_sk -&gt; dim_tipo_evento</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_respuestas</td>
+<td>severidad_sk -&gt; dim_severidad</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_respuestas</td>
+<td>zona_sk -&gt; dim_zona</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos_estado</td>
+<td>fecha_sk -&gt; dim_fecha</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos_estado</td>
+<td>hora_sk -&gt; dim_hora</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos_estado</td>
+<td>tipo_evento_sk -&gt; dim_tipo_evento</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_eventos_estado</td>
+<td>severidad_sk -&gt; dim_severidad</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_lecturas_horarias</td>
+<td>fecha_sk -&gt; dim_fecha</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_lecturas_horarias</td>
+<td>hora_sk -&gt; dim_hora</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_lecturas_horarias</td>
+<td>estacion_sk -&gt; dim_estacion</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_vuelos</td>
+<td>fecha_sk -&gt; dim_fecha</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_vuelos</td>
+<td>hora_sk -&gt; dim_hora</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_vuelos</td>
+<td>aerolinea_sk -&gt; dim_aerolinea</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_vuelos</td>
+<td>aeropuerto_sk -&gt; dim_aeropuerto</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_escalas_cruceros</td>
+<td>fecha_sk -&gt; dim_fecha</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_escalas_cruceros</td>
+<td>hora_llegada_sk -&gt; dim_hora</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_escalas_cruceros</td>
+<td>buque_sk -&gt; dim_buque</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_escalas_cruceros</td>
+<td>muelle_sk -&gt; dim_muelle</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_turismo_mensual</td>
+<td>mes_sk -&gt; dim_mes</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_clima_real_horario</td>
+<td>fecha_sk -&gt; dim_fecha</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_clima_real_horario</td>
+<td>hora_sk -&gt; dim_hora</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_clima_real_horario</td>
+<td>estacion_sk -&gt; dim_estacion</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_mar_horario</td>
+<td>fecha_sk -&gt; dim_fecha</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_mar_horario</td>
+<td>hora_sk -&gt; dim_hora</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integridad referencial</td>
+<td>oro.hecho_mar_horario</td>
+<td>punto_mar_sk -&gt; dim_punto_mar</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>bronce.api.events</td>
+<td>aterrizaje = bronce (última carga)</td>
+<td>✅ ok</td>
+<td style="text-align: right;">71.965</td>
+<td style="text-align: right;">71.965</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>plata.eventos</td>
+<td>bronce = plata + cuarentena</td>
+<td>✅ ok</td>
+<td style="text-align: right;">71.965</td>
+<td style="text-align: right;">71.965</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>bronce.api.readings</td>
+<td>aterrizaje = bronce (última carga)</td>
+<td>✅ ok</td>
+<td style="text-align: right;">1.264.896</td>
+<td style="text-align: right;">1.264.896</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>plata.lecturas</td>
+<td>bronce = plata + cuarentena</td>
+<td>✅ ok</td>
+<td style="text-align: right;">1.264.896</td>
+<td style="text-align: right;">1.264.896</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>bronce.api.roads</td>
+<td>aterrizaje = bronce (última carga)</td>
+<td>✅ ok</td>
+<td style="text-align: right;">5.507</td>
+<td style="text-align: right;">5.507</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>plata.vias</td>
+<td>bronce = plata + cuarentena</td>
+<td>✅ ok</td>
+<td style="text-align: right;">5.507</td>
+<td style="text-align: right;">5.507</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>oro.hecho_eventos</td>
+<td>plata.eventos = oro.hecho_eventos</td>
+<td>✅ ok</td>
+<td style="text-align: right;">71.965</td>
+<td style="text-align: right;">71.965</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>oro.hecho_lecturas_horarias</td>
+<td>suma de n_lecturas = plata.lecturas</td>
+<td>✅ ok</td>
+<td style="text-align: right;">1.261.440</td>
+<td style="text-align: right;">1.261.440</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>oro.hecho_eventos_estado</td>
+<td>plata.eventos_estados = oro.hecho_eventos_estado</td>
+<td>✅ ok</td>
+<td style="text-align: right;">71.965</td>
+<td style="text-align: right;">71.965</td>
+</tr>
+<tr>
+<td>recuentos</td>
+<td>plata.eventos_estados</td>
+<td>cada evento tiene al menos un estado</td>
+<td>✅ ok</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>integración</td>
+<td>oro.hecho_lecturas_horarias</td>
+<td>horas de estación con clima real (Open-Meteo) de su celda</td>
+<td>ℹ️</td>
+<td style="text-align: right;">100,00 %</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td>integración</td>
+<td>oro.hecho_vuelos</td>
+<td>vuelos con aerolínea identificada</td>
+<td>ℹ️</td>
+<td style="text-align: right;">92,95 %</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td>integración</td>
+<td>oro.hecho_vuelos</td>
+<td>vuelos con aeropuerto de origen o destino</td>
+<td>ℹ️</td>
+<td style="text-align: right;">71,49 %</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td>integración</td>
+<td>oro.hecho_escalas_cruceros</td>
+<td>escalas con muelle identificado</td>
+<td>ℹ️</td>
+<td style="text-align: right;">100,00 %</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td>integración</td>
+<td>oro.hecho_eventos</td>
+<td>eventos con tiempo de llegada calculado (red vial OSM)</td>
+<td>ℹ️</td>
+<td style="text-align: right;">97,67 %</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td>integración</td>
+<td>oro.hecho_eventos</td>
+<td>eventos con estación meteorológica asignada</td>
+<td>ℹ️</td>
+<td style="text-align: right;">100,00 %</td>
+<td style="text-align: right;"></td>
+</tr>
+</tbody>
+</table>
+<h2>Anexo A. Trazabilidad: problema de la Fase 1, regla y dónde se aplica</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">#</th>
+<th>Problema (Fase 1)</th>
+<th style="text-align: right;">Filas F1</th>
+<th>Reglas</th>
+<th>Acción</th>
+<th>Dónde</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1</td>
+<td>lecturas: Un día entero repetido con valores distintos (31/10)</td>
+<td style="text-align: right;">3.456</td>
+<td>R01</td>
+<td>cuarentena</td>
+<td>scripts/21_lago_plata.py · lecturas (pipeline.reglas.deduplicar)</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td>lecturas: Ciclo diario desfasado unas 5 h (máximos a las 22 h y a las 8 h)</td>
+<td style="text-align: right;">1.264.896</td>
+<td>R04</td>
+<td>documentación</td>
+<td>scripts/21_lago_plata.py · lecturas (ts_utc, ts_local)</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td>lecturas: Salto brusco de humedad media el 2026-10-01 (75,4 % -&gt; 82,7 %)</td>
+<td style="text-align: right;">3.456</td>
+<td>R05</td>
+<td>bandera</td>
+<td>scripts/21_lago_plata.py · lecturas</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td>lecturas: Atípicos fuera de 3·IQR</td>
+<td style="text-align: right;">5.030</td>
+<td>R06</td>
+<td>bandera</td>
+<td>scripts/21_lago_plata.py · lecturas</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td>lecturas: Lluvia &gt; 10 mm en 5 minutos</td>
+<td style="text-align: right;">92</td>
+<td>R07</td>
+<td>bandera</td>
+<td>scripts/21_lago_plata.py · lecturas</td>
+</tr>
+<tr>
+<td style="text-align: right;">6</td>
+<td>lecturas: Atípicos fuera de 3·IQR</td>
+<td style="text-align: right;">4.065</td>
+<td>R26</td>
+<td>bandera</td>
+<td>scripts/21_lago_plata.py · lecturas</td>
+</tr>
+<tr>
+<td style="text-align: right;">7</td>
+<td>eventos: road_id que no existe en /roads</td>
+<td style="text-align: right;">1.917</td>
+<td>R12</td>
+<td>bandera</td>
+<td>scripts/21_lago_plata.py · eventos; scripts/22_lago_oro.py · hecho_eventos</td>
+</tr>
+<tr>
+<td style="text-align: right;">8</td>
+<td>eventos: road_id nulo (depende del tipo)</td>
+<td style="text-align: right;">41.740</td>
+<td>R13</td>
+<td>documentación</td>
+<td>scripts/21_lago_plata.py · eventos</td>
+</tr>
+<tr>
+<td style="text-align: right;">9</td>
+<td>eventos: Eventos ubicados en el mar</td>
+<td style="text-align: right;">210</td>
+<td>R09, R10</td>
+<td>bandera, cuarentena</td>
+<td>pipeline/referencias.py · calcular + scripts/21_lago_plata.py · eventos<br>scripts/21_lago_plata.py · eventos (pipeline.reglas.separar)</td>
+</tr>
+<tr>
+<td style="text-align: right;">10</td>
+<td>eventos: resolved_at en el futuro: eventos en curso</td>
+<td style="text-align: right;">3</td>
+<td>R14</td>
+<td>corrección</td>
+<td>scripts/21_lago_plata.py · eventos_estados; pipeline/extraccion.py · abiertos</td>
+</tr>
+<tr>
+<td style="text-align: right;">11</td>
+<td>eventos: El 86 % empieza en :00 o :30</td>
+<td style="text-align: right;">62.174</td>
+<td>R15</td>
+<td>bandera</td>
+<td>scripts/21_lago_plata.py · eventos</td>
+</tr>
+<tr>
+<td style="text-align: right;">12</td>
+<td>vias: Tramos repetidos con otro id</td>
+<td style="text-align: right;">278</td>
+<td>R16, R17</td>
+<td>bandera, cuarentena</td>
+<td>scripts/21_lago_plata.py · vias<br>scripts/21_lago_plata.py · vias (pipeline.reglas.deduplicar)</td>
+</tr>
+<tr>
+<td style="text-align: right;">13</td>
+<td>vias: Velocidad máxima &lt; 10 km/h</td>
+<td style="text-align: right;">1</td>
+<td>R18</td>
+<td>corrección</td>
+<td>scripts/21_lago_plata.py · vias</td>
+</tr>
+<tr>
+<td style="text-align: right;">14</td>
+<td>vias: Nombre genérico 'Road <número>'</td>
+<td style="text-align: right;">962</td>
+<td>R19</td>
+<td>corrección</td>
+<td>scripts/21_lago_plata.py · vias</td>
+</tr>
+<tr>
+<td style="text-align: right;">15</td>
+<td>vias: Red vial fragmentada en 51 componentes</td>
+<td style="text-align: right;">1.680</td>
+<td>R20</td>
+<td>documentación</td>
+<td>informe/Servicios_y_tiempos_de_llegada.md</td>
+</tr>
+<tr>
+<td style="text-align: right;">16</td>
+<td>pois: capacity nula</td>
+<td style="text-align: right;">611</td>
+<td>R21</td>
+<td>documentación</td>
+<td>scripts/21_lago_plata.py · pois</td>
+</tr>
+<tr>
+<td style="text-align: right;">17</td>
+<td>pois: address vacía</td>
+<td style="text-align: right;">443</td>
+<td>R22</td>
+<td>corrección</td>
+<td>scripts/21_lago_plata.py · pois</td>
+</tr>
+<tr>
+<td style="text-align: right;">18</td>
+<td>pois: Los 'shelter' son gazebos de playa, no refugios</td>
+<td style="text-align: right;">81</td>
+<td>R23</td>
+<td>corrección</td>
+<td>scripts/21_lago_plata.py · pois</td>
+</tr>
+<tr>
+<td style="text-align: right;">19</td>
+<td>estaciones: Altitud declarada distinta del relieve (&gt; 25 m)</td>
+<td style="text-align: right;">2</td>
+<td>R24</td>
+<td>bandera</td>
+<td>pipeline/referencias.py · calcular + scripts/21_lago_plata.py · estaciones</td>
+</tr>
+<tr>
+<td style="text-align: right;">20</td>
+<td>api: Los endpoints ocultos dan sin token lo que /export protege</td>
+<td style="text-align: right;">-</td>
+<td>R25</td>
+<td>documentación</td>
+<td>pipeline/extraccion.py; informe/Descubrimiento_endpoints.md</td>
+</tr>
+<tr>
+<td style="text-align: right;">21</td>
+<td>api: Zona horaria ambigua (Z, pero lotes cortados a medianoche de Madrid)</td>
+<td style="text-align: right;">-</td>
+<td>R04</td>
+<td>documentación</td>
+<td>scripts/21_lago_plata.py · lecturas (ts_utc, ts_local)</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Regla</th>
+<th>Tabla</th>
+<th>Acción</th>
+<th>Qué hace</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>R01</td>
+<td>lecturas</td>
+<td>cuarentena</td>
+<td>Misma estación y mismo instante repetidos: se queda la última versión, la otra va a cuarentena</td>
+</tr>
+<tr>
+<td>R02</td>
+<td>lecturas</td>
+<td>cuarentena</td>
+<td>Estación o instante nulos, o estación que no está en /stations</td>
+</tr>
+<tr>
+<td>R03</td>
+<td>lecturas</td>
+<td>cuarentena</td>
+<td>Valor físicamente imposible o nulo (temperatura 5-50 °C, humedad 0-100 %, viento 0-250 km/h, presión 870-1085 hPa, lluvia 0-400 mm, visibilidad 0-100 km, UV 0-20)</td>
+</tr>
+<tr>
+<td>R04</td>
+<td>lecturas</td>
+<td>documentación</td>
+<td>Horas en UTC y hora local de Aruba (UTC-4, sin horario de verano); el desfase del ciclo diario no se corrige (decisión #2, informe/Desfase_horario.md)</td>
+</tr>
+<tr>
+<td>R05</td>
+<td>lecturas</td>
+<td>bandera</td>
+<td>regimen_humedad = 'desde_2026_10' a partir del 2026-10-01</td>
+</tr>
+<tr>
+<td>R06</td>
+<td>lecturas</td>
+<td>bandera</td>
+<td>atipico_presion: presión fuera de 3·IQR, se conserva</td>
+</tr>
+<tr>
+<td>R26</td>
+<td>lecturas</td>
+<td>bandera</td>
+<td>atipico_viento: viento fuera de 3·IQR, se conserva</td>
+</tr>
+<tr>
+<td>R07</td>
+<td>lecturas</td>
+<td>bandera</td>
+<td>lluvia_extrema: más de 10 mm en una lectura de 5 minutos</td>
+</tr>
+<tr>
+<td>R08</td>
+<td>eventos</td>
+<td>cuarentena</td>
+<td>id de evento repetido: se queda la última versión</td>
+</tr>
+<tr>
+<td>R09</td>
+<td>eventos</td>
+<td>cuarentena</td>
+<td>Coordenadas nulas o fuera del rectángulo de la isla (no se pueden ubicar)</td>
+</tr>
+<tr>
+<td>R10</td>
+<td>eventos</td>
+<td>bandera</td>
+<td>en_tierra = false: dentro del rectángulo pero en el mar según la costa de OSM</td>
+</tr>
+<tr>
+<td>R11</td>
+<td>eventos</td>
+<td>cuarentena</td>
+<td>Tipo o inicio nulos, o fin anterior al inicio</td>
+</tr>
+<tr>
+<td>R12</td>
+<td>eventos</td>
+<td>bandera</td>
+<td>estado_via = 'inexistente' (y via_sk = -2 en oro): road_id que no está en /roads</td>
+</tr>
+<tr>
+<td>R13</td>
+<td>eventos</td>
+<td>documentación</td>
+<td>estado_via = 'sin_via' (via_sk = -1): no se imputa</td>
+</tr>
+<tr>
+<td>R14</td>
+<td>eventos</td>
+<td>corrección</td>
+<td>estado (programado, en_curso, resuelto) según el momento de cada observación; versiones del estado en plata.eventos_estados y oro.hecho_eventos_estado</td>
+</tr>
+<tr>
+<td>R15</td>
+<td>eventos</td>
+<td>bandera</td>
+<td>inicio_redondeado: empieza en el minuto 0 o 30</td>
+</tr>
+<tr>
+<td>R16</td>
+<td>vias</td>
+<td>bandera</td>
+<td>via_gemela_id: tramos con los mismos atributos y geometría pero otro id (el id más bajo)</td>
+</tr>
+<tr>
+<td>R17</td>
+<td>vias</td>
+<td>cuarentena</td>
+<td>Tramo repetido (misma fila entera, también el id): se queda la última copia</td>
+</tr>
+<tr>
+<td>R18</td>
+<td>vias</td>
+<td>corrección</td>
+<td>limite_kmh &lt; 10 se imputa con la mediana de su tipo de vía (limite_imputado, limite_kmh_original)</td>
+</tr>
+<tr>
+<td>R19</td>
+<td>vias</td>
+<td>corrección</td>
+<td>nombre_oficial nulo cuando el nombre es 'Road <número>' (nombre_generico)</td>
+</tr>
+<tr>
+<td>R20</td>
+<td>vias</td>
+<td>documentación</td>
+<td>Red fragmentada: afecta a los tiempos de llegada (scripts/09_servicios_y_eta.py), se reporta al cliente</td>
+</tr>
+<tr>
+<td>R21</td>
+<td>pois</td>
+<td>documentación</td>
+<td>capacidad nula: no se usa ni se imputa</td>
+</tr>
+<tr>
+<td>R22</td>
+<td>pois</td>
+<td>corrección</td>
+<td>dirección vacía -&gt; nulo</td>
+</tr>
+<tr>
+<td>R23</td>
+<td>pois</td>
+<td>corrección</td>
+<td>tipo_corregido = 'gazebo_playa' para los 'shelter' (es_refugio = false)</td>
+</tr>
+<tr>
+<td>R24</td>
+<td>estaciones</td>
+<td>bandera</td>
+<td>elevacion_dudosa: diferencia de más de 25 m con el relieve (elevacion_relieve_m)</td>
+</tr>
+<tr>
+<td>R25</td>
+<td>api</td>
+<td>documentación</td>
+<td>No se usan los endpoints /export (piden token); se informa al cliente</td>
+</tr>
+<tr>
+<td>V01</td>
+<td>vuelos</td>
+<td>corrección</td>
+<td>Indicativo sin prefijo de aerolínea -&gt; aerolinea_icao nula</td>
+</tr>
+<tr>
+<td>V02</td>
+<td>vuelos</td>
+<td>corrección</td>
+<td>Aeropuerto de origen o destino desconocido -&gt; nulo</td>
+</tr>
+<tr>
+<td>C01</td>
+<td>cruceros</td>
+<td>corrección</td>
+<td>Escala de varios días partida en dos filas -&gt; una escala</td>
+</tr>
+<tr>
+<td>C02</td>
+<td>cruceros</td>
+<td>corrección</td>
+<td>Fila de salida sin '- Dept.' -&gt; se reconoce y se une</td>
+</tr>
+<tr>
+<td>C03</td>
+<td>cruceros</td>
+<td>corrección</td>
+<td>Días seguidos sin hora -&gt; una estadía</td>
+</tr>
+<tr>
+<td>C04</td>
+<td>cruceros</td>
+<td>corrección</td>
+<td>Hora '24.00' -&gt; 00:00 del día siguiente</td>
+</tr>
+<tr>
+<td>C05</td>
+<td>cruceros</td>
+<td>corrección</td>
+<td>Nombre de buque con errata, prefijo MS o paréntesis -&gt; normalizado</td>
+</tr>
+<tr>
+<td>C06</td>
+<td>cruceros</td>
+<td>documentación</td>
+<td>Escala sin hora de llegada o de salida -&gt; nulo</td>
+</tr>
+</tbody>
+</table>
+<h2>Anexo B. Diccionario de las tablas finales (capa oro y MySQL)</h2>
+<p>Tipos en Spark; en MySQL: int → INT, bigint → BIGINT, double → DOUBLE, boolean → BOOLEAN, date → DATE, timestamp → DATETIME, string → VARCHAR(255) (DDL completo en <code>sql/oro_modelo_estrella.sql</code>).</p>
+<h3>dim_fecha</h3>
+<p><em>dimensión conformada</em> · grano: <strong>un día</strong> · 3.287 filas · clave: <code>fecha_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>fecha</td>
+<td>date</td>
+<td></td>
+</tr>
+<tr>
+<td>anio</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>trimestre</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>mes</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre_mes</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>anio_mes</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>mes_sk</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>dia</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>dia_semana</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre_dia</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>anio_iso</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>semana_iso</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>semana_etiqueta</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>es_fin_de_semana</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>es_festivo</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre_festivo</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>es_laborable</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>temporada</td>
+<td>string</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_mes</h3>
+<p><em>dimensión</em> · grano: <strong>un mes (resumen conformado de dim_fecha)</strong> · 108 filas · clave: <code>mes_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>mes_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>anio</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>trimestre</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>mes</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre_mes</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>anio_mes</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>dias</td>
+<td>bigint</td>
+<td></td>
+</tr>
+<tr>
+<td>dias_temporada_alta</td>
+<td>bigint</td>
+<td></td>
+</tr>
+<tr>
+<td>dias_festivos</td>
+<td>bigint</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_hora</h3>
+<p><em>dimensión conformada</em> · grano: <strong>una hora del día</strong> · 25 filas · clave: <code>hora_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>hora_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>hora</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>etiqueta</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>franja</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>es_hora_pico</td>
+<td>boolean</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_estacion</h3>
+<p><em>dimensión conformada (lentamente cambiante, tipo 2)</em> · grano: <strong>una versión de una estación (tipo 2)</strong> · 13 filas · clave: <code>estacion_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>estacion_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>estacion_id</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>codigo</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>distrito</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>latitud</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>longitud</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>elevacion_m</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>activa</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>version</td>
+<td>int</td>
+<td></td>
+</tr>
+<tr>
+<td>valido_desde</td>
+<td>date</td>
+<td></td>
+</tr>
+<tr>
+<td>valido_hasta</td>
+<td>date</td>
+<td></td>
+</tr>
+<tr>
+<td>es_actual</td>
+<td>boolean</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_zona</h3>
+<p><em>dimensión conformada</em> · grano: <strong>un distrito</strong> · 7 filas · clave: <code>zona_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>zona_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>distrito</td>
+<td>string</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_via</h3>
+<p><em>dimensión</em> · grano: <strong>un tramo de vía</strong> · 5.231 filas · clave: <code>via_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>via_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>via_id</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>tipo_via</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>tipo_via_nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>carriles</td>
+<td>bigint</td>
+<td></td>
+</tr>
+<tr>
+<td>limite_kmh</td>
+<td>bigint</td>
+<td></td>
+</tr>
+<tr>
+<td>longitud_m</td>
+<td>double</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_tipo_evento</h3>
+<p><em>dimensión conformada</em> · grano: <strong>un tipo de incidente</strong> · 11 filas · clave: <code>tipo_evento_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>tipo_evento_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>codigo</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>categoria</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>servicio_principal</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>es_emergencia</td>
+<td>boolean</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_severidad</h3>
+<p><em>dimensión conformada</em> · grano: <strong>un nivel de severidad</strong> · 5 filas · clave: <code>severidad_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>severidad_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>codigo</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>orden</td>
+<td>int</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_servicio</h3>
+<p><em>dimensión conformada</em> · grano: <strong>un servicio de emergencia</strong> · 4 filas · clave: <code>servicio_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>servicio_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>codigo</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>objetivo_min</td>
+<td>double</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_base</h3>
+<p><em>dimensión</em> · grano: <strong>una base de salida de un servicio</strong> · 16 filas · clave: <code>base_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>base_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>servicio</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre_visible</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>tiene_nombre_osm</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>latitud</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>longitud</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>lugar_cercano</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>metros_al_lugar_cercano</td>
+<td>double</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_aerolinea</h3>
+<p><em>dimensión</em> · grano: <strong>una aerolínea</strong> · 83 filas · clave: <code>aerolinea_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>aerolinea_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>codigo_icao</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>tipo</td>
+<td>string</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_aeropuerto</h3>
+<p><em>dimensión</em> · grano: <strong>un aeropuerto</strong> · 166 filas · clave: <code>aeropuerto_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>aeropuerto_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>codigo_icao</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>pais</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>region</td>
+<td>string</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_buque</h3>
+<p><em>dimensión</em> · grano: <strong>un crucero</strong> · 141 filas · clave: <code>buque_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>buque_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_muelle</h3>
+<p><em>dimensión</em> · grano: <strong>un muelle</strong> · 8 filas · clave: <code>muelle_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>muelle_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>codigo</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>dim_punto_mar</h3>
+<p><em>dimensión</em> · grano: <strong>un punto del mar</strong> · 4 filas · clave: <code>punto_mar_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>punto_mar_sk</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>codigo</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>nombre</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>latitud</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>longitud</td>
+<td>double</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_eventos</h3>
+<p><em>hecho transaccional</em> · grano: <strong>un incidente</strong> · 71.965 filas · clave: <code>evento_id</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>evento_id</td>
+<td>string</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>→ dim_fecha</td>
+</tr>
+<tr>
+<td>hora_sk</td>
+<td>int</td>
+<td>→ dim_hora</td>
+</tr>
+<tr>
+<td>tipo_evento_sk</td>
+<td>int</td>
+<td>→ dim_tipo_evento</td>
+</tr>
+<tr>
+<td>severidad_sk</td>
+<td>int</td>
+<td>→ dim_severidad</td>
+</tr>
+<tr>
+<td>via_sk</td>
+<td>int</td>
+<td>→ dim_via</td>
+</tr>
+<tr>
+<td>zona_sk</td>
+<td>int</td>
+<td>→ dim_zona</td>
+</tr>
+<tr>
+<td>estacion_sk</td>
+<td>int</td>
+<td>→ dim_estacion</td>
+</tr>
+<tr>
+<td>servicio_principal_sk</td>
+<td>int</td>
+<td>→ dim_servicio</td>
+</tr>
+<tr>
+<td>inicio_local</td>
+<td>timestamp_ntz</td>
+<td></td>
+</tr>
+<tr>
+<td>fin_local</td>
+<td>timestamp_ntz</td>
+<td></td>
+</tr>
+<tr>
+<td>latitud</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>longitud</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>radio_m</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>duracion_min</td>
+<td>double</td>
+<td>medida (aditiva)</td>
+</tr>
+<tr>
+<td>eta_min</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>distancia_km</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>resuelto</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>estado_actual</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>en_tierra</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>inicio_redondeado</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>kafka_publicado</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>n_eventos</td>
+<td>int</td>
+<td>medida (aditiva)</td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_respuestas</h3>
+<p><em>hecho transaccional</em> · grano: <strong>un servicio que acude a un incidente</strong> · 87.282 filas · clave: <code>evento_id, servicio_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>evento_id</td>
+<td>string</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>→ dim_fecha</td>
+</tr>
+<tr>
+<td>hora_sk</td>
+<td>int</td>
+<td>→ dim_hora</td>
+</tr>
+<tr>
+<td>servicio_sk</td>
+<td>int</td>
+<td>clave → dim_servicio</td>
+</tr>
+<tr>
+<td>base_sk</td>
+<td>int</td>
+<td>→ dim_base</td>
+</tr>
+<tr>
+<td>tipo_evento_sk</td>
+<td>int</td>
+<td>→ dim_tipo_evento</td>
+</tr>
+<tr>
+<td>severidad_sk</td>
+<td>int</td>
+<td>→ dim_severidad</td>
+</tr>
+<tr>
+<td>zona_sk</td>
+<td>int</td>
+<td>→ dim_zona</td>
+</tr>
+<tr>
+<td>eta_min</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>distancia_km</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>acceso_m</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>es_principal</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>fuera_de_objetivo</td>
+<td>boolean</td>
+<td>medida (bandera: se cuenta o se promedia (% fuera del objetivo))</td>
+</tr>
+<tr>
+<td>minutos_de_exceso</td>
+<td>double</td>
+<td>medida (aditiva)</td>
+</tr>
+<tr>
+<td>n_respuestas</td>
+<td>int</td>
+<td>medida (aditiva)</td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_eventos_estado</h3>
+<p><em>hecho de historia de estados (ciclo de vida)</em> · grano: <strong>una versión del estado de un incidente (programado, en curso o resuelto)</strong> · 71.965 filas · clave: <code>evento_id, version</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>evento_id</td>
+<td>string</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>version</td>
+<td>int</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>estado</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>tipo_evento_sk</td>
+<td>int</td>
+<td>→ dim_tipo_evento</td>
+</tr>
+<tr>
+<td>severidad_sk</td>
+<td>int</td>
+<td>→ dim_severidad</td>
+</tr>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>→ dim_fecha</td>
+</tr>
+<tr>
+<td>hora_sk</td>
+<td>int</td>
+<td>→ dim_hora</td>
+</tr>
+<tr>
+<td>valido_desde_utc</td>
+<td>timestamp</td>
+<td></td>
+</tr>
+<tr>
+<td>valido_hasta_utc</td>
+<td>timestamp</td>
+<td></td>
+</tr>
+<tr>
+<td>fin_publicado_utc</td>
+<td>timestamp</td>
+<td></td>
+</tr>
+<tr>
+<td>es_actual</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>origen</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>horas_en_estado</td>
+<td>double</td>
+<td>medida (aditiva (horas-evento; nula en la versión actual))</td>
+</tr>
+<tr>
+<td>n_versiones</td>
+<td>int</td>
+<td>medida (aditiva)</td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_lecturas_horarias</h3>
+<p><em>hecho de instantánea periódica</em> · grano: <strong>una estación en una hora (hora de Aruba)</strong> · 105.132 filas · clave: <code>estacion_sk, fecha_sk, hora_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>clave → dim_fecha</td>
+</tr>
+<tr>
+<td>hora_sk</td>
+<td>int</td>
+<td>clave → dim_hora</td>
+</tr>
+<tr>
+<td>estacion_sk</td>
+<td>int</td>
+<td>clave → dim_estacion</td>
+</tr>
+<tr>
+<td>hora_local</td>
+<td>timestamp_ntz</td>
+<td></td>
+</tr>
+<tr>
+<td>temperatura_media</td>
+<td>double</td>
+<td>medida (no aditiva: para agregar, ponderar por n_lecturas)</td>
+</tr>
+<tr>
+<td>temperatura_max</td>
+<td>double</td>
+<td>medida (no aditiva (máximo))</td>
+</tr>
+<tr>
+<td>temperatura_min</td>
+<td>double</td>
+<td>medida (no aditiva (mínimo))</td>
+</tr>
+<tr>
+<td>humedad_media</td>
+<td>double</td>
+<td>medida (no aditiva: ponderar por n_lecturas)</td>
+</tr>
+<tr>
+<td>viento_medio</td>
+<td>double</td>
+<td>medida (no aditiva: ponderar por n_lecturas)</td>
+</tr>
+<tr>
+<td>viento_max</td>
+<td>double</td>
+<td>medida (no aditiva (máximo))</td>
+</tr>
+<tr>
+<td>presion_media</td>
+<td>double</td>
+<td>medida (no aditiva: ponderar por n_lecturas)</td>
+</tr>
+<tr>
+<td>lluvia_mm</td>
+<td>double</td>
+<td>medida (semiaditiva: se suma en el tiempo, no entre estaciones o puntos (ahí se promedia))</td>
+</tr>
+<tr>
+<td>uv_max</td>
+<td>double</td>
+<td>medida (no aditiva (máximo))</td>
+</tr>
+<tr>
+<td>uv_medio</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>visibilidad_media</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>n_lecturas</td>
+<td>bigint</td>
+<td>medida (aditiva)</td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_vuelos</h3>
+<p><em>hecho transaccional</em> · grano: <strong>un aterrizaje o despegue en TNCA</strong> · 9.895 filas · clave: <code>icao24, movimiento, momento_local</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>→ dim_fecha</td>
+</tr>
+<tr>
+<td>hora_sk</td>
+<td>int</td>
+<td>→ dim_hora</td>
+</tr>
+<tr>
+<td>aerolinea_sk</td>
+<td>int</td>
+<td>→ dim_aerolinea</td>
+</tr>
+<tr>
+<td>aeropuerto_sk</td>
+<td>int</td>
+<td>→ dim_aeropuerto</td>
+</tr>
+<tr>
+<td>movimiento</td>
+<td>string</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>icao24</td>
+<td>string</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>indicativo</td>
+<td>string</td>
+<td></td>
+</tr>
+<tr>
+<td>momento_local</td>
+<td>timestamp_ntz</td>
+<td>clave</td>
+</tr>
+<tr>
+<td>minutos_seguido</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>n_movimientos</td>
+<td>int</td>
+<td>medida (aditiva)</td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_escalas_cruceros</h3>
+<p><em>hecho transaccional</em> · grano: <strong>una escala de un crucero</strong> · 959 filas · clave: <code>buque_sk, fecha_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>clave → dim_fecha</td>
+</tr>
+<tr>
+<td>hora_llegada_sk</td>
+<td>int</td>
+<td>→ dim_hora</td>
+</tr>
+<tr>
+<td>buque_sk</td>
+<td>int</td>
+<td>clave → dim_buque</td>
+</tr>
+<tr>
+<td>muelle_sk</td>
+<td>int</td>
+<td>→ dim_muelle</td>
+</tr>
+<tr>
+<td>llegada_local</td>
+<td>timestamp_ntz</td>
+<td></td>
+</tr>
+<tr>
+<td>salida_local</td>
+<td>timestamp_ntz</td>
+<td></td>
+</tr>
+<tr>
+<td>horas_en_puerto</td>
+<td>double</td>
+<td>medida (aditiva)</td>
+</tr>
+<tr>
+<td>dias_en_puerto</td>
+<td>bigint</td>
+<td>medida (aditiva (días-buque))</td>
+</tr>
+<tr>
+<td>varios_dias</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>n_escalas</td>
+<td>int</td>
+<td>medida (aditiva)</td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_turismo_mensual</h3>
+<p><em>hecho de instantánea periódica</em> · grano: <strong>un mes</strong> · 7 filas · clave: <code>mes_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>mes_sk</td>
+<td>int</td>
+<td>clave → dim_mes</td>
+</tr>
+<tr>
+<td>turistas_estancia</td>
+<td>bigint</td>
+<td>medida (aditiva (llegadas del mes))</td>
+</tr>
+<tr>
+<td>fuente</td>
+<td>string</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_clima_real_horario</h3>
+<p><em>hecho de instantánea periódica</em> · grano: <strong>una estación en una hora (clima real de su celda)</strong> · 52.788 filas · clave: <code>estacion_sk, fecha_sk, hora_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>clave → dim_fecha</td>
+</tr>
+<tr>
+<td>hora_sk</td>
+<td>int</td>
+<td>clave → dim_hora</td>
+</tr>
+<tr>
+<td>estacion_sk</td>
+<td>int</td>
+<td>clave → dim_estacion</td>
+</tr>
+<tr>
+<td>ts_local</td>
+<td>timestamp_ntz</td>
+<td></td>
+</tr>
+<tr>
+<td>temperatura_c</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>humedad_pct</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>lluvia_mm</td>
+<td>double</td>
+<td>medida (semiaditiva: se suma en el tiempo, no entre estaciones o puntos (ahí se promedia))</td>
+</tr>
+<tr>
+<td>nubosidad_pct</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>viento_kmh</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>viento_dir_grados</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>rafagas_kmh</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>radiacion_wm2</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>uv</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>es_de_dia</td>
+<td>boolean</td>
+<td></td>
+</tr>
+<tr>
+<td>fuente</td>
+<td>string</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<h3>hecho_mar_horario</h3>
+<p><em>hecho de instantánea periódica</em> · grano: <strong>un punto del mar en una hora</strong> · 26.394 filas · clave: <code>punto_mar_sk, fecha_sk, hora_sk</code></p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tipo</th>
+<th>Papel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fecha_sk</td>
+<td>int</td>
+<td>clave → dim_fecha</td>
+</tr>
+<tr>
+<td>hora_sk</td>
+<td>int</td>
+<td>clave → dim_hora</td>
+</tr>
+<tr>
+<td>punto_mar_sk</td>
+<td>int</td>
+<td>clave → dim_punto_mar</td>
+</tr>
+<tr>
+<td>ts_local</td>
+<td>timestamp_ntz</td>
+<td></td>
+</tr>
+<tr>
+<td>altura_ola_m</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>periodo_ola_s</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>direccion_ola_grados</td>
+<td>bigint</td>
+<td></td>
+</tr>
+<tr>
+<td>altura_mar_fondo_m</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>altura_mar_viento_m</td>
+<td>double</td>
+<td></td>
+</tr>
+<tr>
+<td>temperatura_mar_c</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>corriente_kmh</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+<tr>
+<td>nivel_mar_m</td>
+<td>double</td>
+<td>medida (no aditiva (promediar o recalcular desde los hechos))</td>
+</tr>
+</tbody>
+</table></body></html>
