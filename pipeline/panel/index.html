@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipeline Aruba · panel de carga</title>
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<header class="cabecera">
+  <div class="marca">
+    <span class="logo" aria-hidden="true"><i></i><i></i><i></i></span>
+    <div>
+      <h1>Pipeline de carga <span class="tenue">· Aruba</span></h1>
+      <p class="sub">Fase 2 · API del cliente y fuentes públicas → lago bronce, plata y oro → MySQL → Power BI</p>
+    </div>
+  </div>
+  <div class="estado-ejecucion">
+    <span id="chipEstado" class="chip chip-reposo"><b></b><span>en reposo</span></span>
+    <div class="ejec-datos">
+      <span id="ejecId" class="mono">sin ejecución</span>
+      <span id="ejecModo" class="tenue"></span>
+    </div>
+    <span id="reloj" class="reloj mono">00:00</span>
+  </div>
+  <div class="acciones">
+    <div class="grupo">
+      <select id="selModo" aria-label="Qué ejecutar">
+        <option value="incremental|">Incremental (VPN)</option>
+        <option value="completo|">Completo (VPN)</option>
+        <option value="incremental|--sin-extraccion">Rehacer el lago sin extraer</option>
+        <option value="incremental|--demo" selected>Demo: API simulada</option>
+      </select>
+      <label class="check"><input type="checkbox" id="chkMysql"> sin MySQL</label>
+      <button id="btnEjecutar" class="btn primario">▶ Ejecutar</button>
+      <button id="btnDetener" class="btn peligro" hidden>■ Detener</button>
+    </div>
+    <div class="grupo">
+      <select id="selRepetir" aria-label="Ejecución para reproducir"></select>
+      <div class="velocidades" role="group" aria-label="Velocidad">
+        <button data-vel="1">1×</button><button data-vel="5" class="activa">5×</button><button data-vel="25">25×</button>
+      </div>
+      <button id="btnRepetir" class="btn">⟲ Reproducir</button>
+    </div>
+  </div>
+</header>
+
+<div id="aviso" class="aviso" hidden></div>
+
+<main>
+  <section class="tarjeta flujo-tarjeta">
+    <div class="titulo-seccion"><h2>Flujo de datos</h2><span class="tenue" id="pasoActual">esperando</span></div>
+    <div class="flujo-envoltura">
+      <svg id="flujo" viewBox="0 0 1200 230" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Flujo del pipeline">
+        <defs>
+          <linearGradient id="gradCable" x1="0" x2="1"><stop offset="0" stop-color="#4fd1ff" stop-opacity=".15"/><stop offset="1" stop-color="#4fd1ff" stop-opacity=".55"/></linearGradient>
+          <filter id="brillo" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+        </defs>
+        <g id="cables"></g>
+        <g id="particulas"></g>
+        <g id="nodos"></g>
+      </svg>
+    </div>
+    <ol class="pasos" id="pasos"></ol>
+  </section>
+
+  <div class="columnas">
+    <section class="tarjeta">
+      <div class="titulo-seccion"><h2>Extracción</h2><span class="tenue">ventanas [desde, hasta) · marca de agua</span></div>
+      <div class="metricas">
+        <div><span class="num" id="mPeticiones">0</span><span class="et">peticiones</span></div>
+        <div><span class="num" id="mFilas">0</span><span class="et">filas recibidas</span></div>
+        <div class="ambar"><span class="num" id="mReintentos">0</span><span class="et">reintentos</span></div>
+        <div class="rojo"><span class="num" id="mErrores">0</span><span class="et">errores</span></div>
+      </div>
+      <div id="ventanas" class="ventanas"><p class="vacio">Las ventanas aparecen cuando empieza la extracción.</p></div>
+      <div class="ticker" id="ticker" aria-live="polite"></div>
+    </section>
+
+    <section class="tarjeta">
+      <div class="titulo-seccion"><h2>Capas del lago</h2><span class="tenue">cada tabla al escribirse</span></div>
+      <div class="capas">
+        <div class="capa bronce"><header><b>Bronce</b><span class="num" id="tBronce">0</span></header><ul id="lBronce"></ul></div>
+        <div class="capa plata"><header><b>Plata</b><span class="num" id="tPlata">0</span></header><ul id="lPlata"></ul></div>
+        <div class="capa oro"><header><b>Oro</b><span class="num" id="tOro">0</span></header><ul id="lOro"></ul></div>
+      </div>
+    </section>
+
+    <section class="tarjeta">
+      <div class="titulo-seccion"><h2>Calidad</h2><span class="tenue" id="calidadResumen">controles en cada carga</span></div>
+      <div class="controles" id="controles"></div>
+      <div class="leyenda"><span><i class="ok"></i>correcto</span><span><i class="fallo"></i>fallido</span><span><i class="info"></i>integración</span></div>
+      <h3>Reglas de limpieza</h3>
+      <ul class="reglas" id="reglas"><li class="vacio">Aparecen al procesar la capa plata.</li></ul>
+    </section>
+  </div>
+
+  <div class="columnas dos">
+    <section class="tarjeta">
+      <div class="titulo-seccion"><h2>Consola</h2><label class="check"><input type="checkbox" id="chkDetalle"> ver salida de Spark</label></div>
+      <pre id="consola" class="consola"></pre>
+    </section>
+    <section class="tarjeta">
+      <div class="titulo-seccion"><h2>Historial y marcas de agua</h2></div>
+      <ul class="historial" id="historial"></ul>
+      <h3>Cargado hasta</h3>
+      <ul class="marcas" id="marcas"></ul>
+    </section>
+  </div>
+</main>
+<footer class="pie tenue">Panel local del pipeline (<span class="mono">python -m pipeline panel</span>) · los datos de la API son simulados por el cliente; el modo demo usa además una API simulada propia</footer>
+<script src="panel.js"></script>
+</body>
+</html>
